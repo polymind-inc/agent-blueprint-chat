@@ -1,0 +1,27 @@
+# Local Agent registrations and credentials
+agents.local.json
+agents.registered.json
+agents.registered.json.*.tmp
+.env
+.env.*
+!/.env.example
+.npmrc
+.azure/
+.aws/
+*.key
+*.pem
+*.pfx
+*.p12
+
+# Dependencies and generated files
+node_modules/
+dist/
+build/
+.react-router/
+coverage/
+npm-debug.log*
+*.log
+
+# OS metadata
+.DS_Store
+Thumbs.db

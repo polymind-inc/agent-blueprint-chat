@@ -1,0 +1,313 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { sameAgentConnection } from '../agent-settings.js';
+import { appName } from '../name.js';
+import { startDebugRun } from './debug.js';
+import { createEntraClient, normalizeClientId, normalizeTenantId } from './entra.js';
+import { invokeAgent, normalizeAgent } from './foundry.js';
+import { privateHeaders, readJson, RequestError } from './http.js';
+import { loadAgentRegistry } from './registry.js';
+
+const localOrigin = 'http://localhost:4317';
+const cookieName = 'foundry_chat';
+const sessionLifetime = 8 * 60 * 60_000;
+
+const randomId = () => randomBytes(32).toString('base64url');
+const emptyThread = () => ({ messages: [] });
+
+function agentState({ id, name, protocol, endpointUrl, scope }, thread, signedIn) {
+  return { id, name, protocol, endpointUrl, scope, singleTurn: thread?.singleTurn ?? false,
+    connected: signedIn, messages: thread?.messages ?? [], draft: thread?.draft,
+    debugEnabled: thread?.debugEnabled ?? false, debugRuns: thread?.debugRuns ?? [] };
+}
+
+function errorResponse(error, headers, debugRuns) {
+  if (error instanceof RequestError) {
+    return Response.json({ error: error.message, requestId: error.requestId, debugRuns }, { status: error.status, headers });
+  }
+  if (error?.name === 'TimeoutError') {
+    return Response.json({ error: 'The agent did not respond in time.', debugRuns }, { status: 504, headers });
+  }
+  return Response.json({ error: 'Could not reach Foundry. Check the connection settings.', debugRuns }, { status: 502, headers });
+}
+
+const mutations = new Set(['agents', 'agents/update', 'agents/delete', 'login', 'logout', 'reset', 'chat', 'debug']);
+
+export function createChatService({
+  fetcher = fetch, registryPath, clientId: configuredClientId, tenantId: configuredTenantId,
+  clientSecret, origin = localOrigin,
+} = {}) {
+  const sessions = new Map();
+  const clientId = normalizeClientId(configuredClientId);
+  const tenantId = normalizeTenantId(configuredTenantId);
+  const entra = clientId && createEntraClient({ clientId, tenantId, clientSecret, redirectUri: `${origin}/auth/callback`, fetcher });
+  const { agents, save } = loadAgentRegistry(registryPath);
+
+  function stateFor(session) {
+    return {
+      agents: [...agents.values()].map(agent => agentState(agent, session.threads.get(agent.id), Boolean(session.identity))),
+      signInAvailable: Boolean(entra),
+      account: session.identity ? { name: session.identity.name } : null,
+    };
+  }
+
+  function setSessionCookie(headers, id) {
+    headers.set('Set-Cookie', `${cookieName}=${id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${sessionLifetime / 1000}`);
+  }
+
+  function beginAuth(session, agentId, identity, scope, debug) {
+    const { url, pending } = entra.start(agentId, identity, scope);
+    session.pending = { ...pending, debug };
+    return url;
+  }
+
+  function setAccessToken(thread, token) {
+    thread.accessToken = token.access_token;
+    thread.tokenExpiresAt = Date.now() + Number(token.expires_in) * 1000;
+  }
+
+  function acquireAgentToken(session, agent, thread, debug) {
+    if (thread.tokenExpiresAt > Date.now() + 30_000) {
+      debug?.step('token-cache', 'reused');
+      return thread.accessToken;
+    }
+    // Serialize refresh-token rotation across different Agents in the same browser session.
+    const transaction = (session.refreshQueue ?? Promise.resolve()).then(async () => {
+      const startedAt = performance.now();
+      let token;
+      try {
+        token = await entra.refresh(session.identity, session.refreshToken, agent.scope);
+      } catch (error) {
+        debug?.step('token-refresh', 'failed', { startedAt });
+        throw error;
+      }
+      debug?.step('token-refresh', token ? 'succeeded' : 'interaction-required', { startedAt });
+      if (!token) return null;
+      if (typeof token.refresh_token === 'string' && token.refresh_token) session.refreshToken = token.refresh_token;
+      setAccessToken(thread, token);
+      return thread.accessToken;
+    });
+    session.refreshQueue = transaction.catch(() => {});
+    return transaction;
+  }
+
+  function ensureAgentIdle(agentId) {
+    for (const session of sessions.values()) {
+      if (session.threads.get(agentId)?.busy) {
+        throw new RequestError(409, 'Try again after the agent finishes its current request.');
+      }
+    }
+  }
+
+  function clearAgentConnections(agentId) {
+    for (const session of sessions.values()) {
+      session.threads.delete(agentId);
+      if (session.pending?.agentScope && session.pending.agentId === agentId) delete session.pending;
+    }
+  }
+
+  async function handle(req, operation, headers) {
+    const url = new URL(req.url);
+    const host = req.headers.get('host') ?? url.host;
+    if (host !== new URL(origin).host || url.origin !== origin || (req.method === 'POST' && req.headers.get('origin') !== origin)) {
+      throw new RequestError(403, 'Open the app on localhost to perform this action.');
+    }
+    const json = (body, status = 200) => Response.json(body, { status, headers });
+    const redirect = location => {
+      headers.set('Location', location);
+      return new Response(null, { status: 303, headers });
+    };
+    const cookie = /(?:^|; *)foundry_chat=([A-Za-z0-9_-]{43})(?:;|$)/.exec(req.headers.get('cookie') ?? '')?.[1];
+    const now = Date.now();
+    for (const [id, session] of sessions) {
+      if (session.expiresAt <= now) sessions.delete(id);
+    }
+    let session = sessions.get(cookie);
+
+    if (req.method === 'GET' && operation === 'callback') {
+      const pending = session?.pending;
+      if (!pending || pending.expiresAt <= now || pending.state !== url.searchParams.get('state')) {
+        return redirect('/?auth=state');
+      }
+      delete session.pending;
+      const back = `/?agent=${encodeURIComponent(pending.agentId ?? '')}`;
+      const code = url.searchParams.get('code');
+      const finishConsent = (outcome, errorCode) => {
+        const diagnosticCode = Number.isInteger(errorCode) ? `AADSTS${errorCode}` : undefined;
+        pending.debug?.step('consent', outcome, { code: diagnosticCode });
+        pending.debug?.finish(outcome === 'succeeded' ? 'consent-completed' : 'failed');
+      };
+      if (!code || url.searchParams.has('error')) {
+        finishConsent('failed');
+        return redirect(`${back}&auth=consent`);
+      }
+      const thread = pending.agentScope ? session.threads.get(pending.agentId) : null;
+      if (thread?.busy) {
+        finishConsent('failed');
+        return redirect(`${back}&auth=busy`);
+      }
+      if (thread) thread.busy = true;
+      try {
+        const { identity, token, errorCode } = await entra.redeem(code, pending);
+        if (!identity || sessions.get(cookie) !== session) {
+          finishConsent('failed', errorCode);
+          return redirect(`${back}&auth=token${Number.isInteger(errorCode) ? `&code=AADSTS${errorCode}` : ''}`);
+        }
+        if (pending.agentScope) {
+          if (!thread || session.identity?.tenantId !== identity.tenantId || session.identity?.subject !== identity.subject) {
+            finishConsent('failed');
+            return redirect(`${back}&auth=account`);
+          }
+          setAccessToken(thread, token);
+        } else {
+          const id = randomId();
+          sessions.delete(cookie);
+          sessions.set(id, session);
+          session.expiresAt = Date.now() + sessionLifetime;
+          session.identity = identity;
+          delete session.pending;
+          setSessionCookie(headers, id);
+        }
+        if (typeof token.refresh_token === 'string' && token.refresh_token) session.refreshToken = token.refresh_token;
+        finishConsent('succeeded');
+        return redirect(back);
+      } catch {
+        finishConsent('failed');
+        return redirect(`${back}&auth=token`);
+      } finally {
+        if (thread) thread.busy = false;
+      }
+    }
+
+    if ((req.method === 'GET' || req.method === 'HEAD') && operation === 'state') {
+      if (!session) {
+        const id = randomId();
+        session = { expiresAt: now + sessionLifetime, threads: new Map() };
+        sessions.set(id, session);
+        setSessionCookie(headers, id);
+      }
+      return json(stateFor(session));
+    }
+
+    if (req.method !== 'POST' || !mutations.has(operation)) {
+      throw new RequestError(404, 'Page not found.');
+    }
+    if (!session) throw new RequestError(401, 'Reload the page to continue.');
+
+    const payload = await readJson(req);
+    if (operation === 'login') {
+      if (!entra) throw new RequestError(412, 'Set ENTRA_CLIENT_ID before starting the app to enable sign-in.');
+      if (session.identity) throw new RequestError(409, 'You are already signed in.');
+      const returnAgent = agents.has(payload.agentId) ? payload.agentId : undefined;
+      return json({ authorizeUrl: beginAuth(session, returnAgent) });
+    }
+    if (operation === 'logout') {
+      sessions.delete(cookie);
+      session = { expiresAt: now + sessionLifetime, threads: new Map() };
+      const id = randomId();
+      sessions.set(id, session);
+      setSessionCookie(headers, id);
+      return json(stateFor(session));
+    }
+
+    if (operation.startsWith('agents')) {
+      const creating = operation === 'agents';
+      const id = creating ? `local-${randomUUID()}` : payload.agentId;
+      const existing = agents.get(id);
+      if (!creating && !existing) throw new RequestError(404, 'Agent not found.');
+      if (operation === 'agents/delete') {
+        ensureAgentIdle(id);
+        const next = new Map(agents);
+        next.delete(id);
+        save(next);
+        agents.delete(id);
+        clearAgentConnections(id);
+        return json(stateFor(session));
+      }
+
+      const agent = normalizeAgent(payload, id);
+      const duplicate = [...agents.values()].find(other => other.id !== id && sameAgentConnection(other, agent));
+      if (duplicate) throw new RequestError(409, `“${duplicate.name}” already uses these connection settings.`);
+      const changed = existing && !sameAgentConnection(existing, agent);
+      if (changed) ensureAgentIdle(id);
+      save(new Map(agents).set(id, agent));
+      agents.set(id, agent);
+      if (changed) clearAgentConnections(id);
+      return json({ agent: agentState(agent, session.threads.get(id), Boolean(session.identity)) }, creating ? 201 : 200);
+    }
+
+    const { agentId, message } = payload;
+    const agent = agents.get(agentId);
+    if (!agent) throw new RequestError(404, 'Agent not found.');
+    const thread = session.threads.get(agentId) ?? emptyThread();
+    if (thread.busy) throw new RequestError(409, 'Try again after the current request finishes.');
+
+    if (operation === 'debug') {
+      if (!session.identity) throw new RequestError(401, `Sign in to ${appName}.`);
+      if (typeof payload.enabled !== 'boolean') throw new RequestError(400, 'Choose whether to record diagnostics.');
+      thread.debugEnabled = payload.enabled;
+      session.threads.set(agentId, thread);
+      return json({ debugEnabled: thread.debugEnabled, debugRuns: thread.debugRuns ?? [] });
+    }
+
+    if (operation === 'reset') {
+      thread.messages = [];
+      delete thread.responseId;
+      delete thread.agentSessionId;
+      delete thread.contextId;
+      delete thread.taskId;
+      delete thread.draft;
+      return json({ messages: thread.messages });
+    }
+
+    const input = typeof message === 'string' ? message.trim() : '';
+    if (!input || input.length > 4000) throw new RequestError(400, 'Enter a message between 1 and 4,000 characters.');
+    if (!session.identity) {
+      throw new RequestError(401, `Sign in to ${appName}.`);
+    }
+    session.threads.set(agentId, thread);
+    thread.busy = true;
+    const privateValues = [clientSecret, cookie, session.refreshToken];
+    const debug = startDebugRun(thread, agent.protocol, privateValues);
+    const diagnostics = debug ? thread.debugRuns : undefined;
+    try {
+      const accessToken = await acquireAgentToken(session, agent, thread, debug);
+      if (sessions.get(cookie) !== session) throw new RequestError(401, 'Sign in again to continue.');
+      if (!accessToken) {
+        thread.draft = input;
+        debug?.step('consent', 'interaction-required');
+        debug?.finish('awaiting-consent');
+        return json({ authorizeUrl: beginAuth(session, agent.id, session.identity, agent.scope, debug), debugRuns: diagnostics });
+      }
+      privateValues.push(accessToken, session.refreshToken);
+      const result = await invokeAgent(agent, accessToken, input, thread, fetcher, { debug, privateValues });
+      thread.responseId = result.responseId;
+      thread.agentSessionId = result.agentSessionId;
+      thread.contextId = result.contextId;
+      thread.taskId = result.taskId;
+      thread.singleTurn = result.singleTurn;
+      delete thread.draft;
+      thread.messages.push({ role: 'user', text: input }, { role: 'assistant', text: result.text, tools: result.tools });
+      thread.messages = thread.messages.slice(-100);
+      debug?.finish('succeeded');
+      return json({ messages: thread.messages, singleTurn: thread.singleTurn, debugRuns: diagnostics });
+    } catch (error) {
+      if (error?.status === 401) {
+        delete thread.accessToken;
+        delete thread.tokenExpiresAt;
+      }
+      debug?.finish(error?.name === 'TimeoutError' ? 'timeout' : 'failed');
+      return errorResponse(error, headers, diagnostics);
+    } finally {
+      thread.busy = false;
+    }
+  }
+
+  return async (request, operation) => {
+    const headers = privateHeaders();
+    try {
+      return await handle(request, operation, headers);
+    } catch (error) {
+      return errorResponse(error, headers);
+    }
+  };
+}

@@ -1,0 +1,74 @@
+import assert from 'node:assert/strict';
+import { request as httpRequest } from 'node:http';
+import { test } from 'node:test';
+import { createServer } from 'vite';
+
+test('framework development serves server-rendered HTML, session cookies and resource routes', async t => {
+  const vite = await createServer({ server: { host: '127.0.0.1', port: 0 } });
+  t.after(() => vite.close());
+  await vite.listen();
+  const headers = { Host: `localhost:${process.env.PORT ?? 4317}` };
+
+  function request(path, body, host = headers.Host) {
+    return new Promise((resolve, reject) => {
+      const payload = body && JSON.stringify(body);
+      const options = { hostname: '127.0.0.1', port: vite.httpServer.address().port, path, headers: { ...headers, Host: host } };
+      if (payload) {
+        options.method = 'POST';
+        Object.assign(options.headers, { Origin: `http://${host}`, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
+      }
+      const request = httpRequest(options, async response => {
+        const chunks = [];
+        try {
+          for await (const chunk of response) chunks.push(chunk);
+          resolve({ status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks).toString('utf8') });
+        } catch (error) { reject(error); }
+      });
+      request.on('error', reject);
+      request.setTimeout(5_000, () => request.destroy(new Error(`Request timed out: ${path}`)));
+      request.end(payload);
+    });
+  }
+
+  const page = await request('/');
+  assert.equal(page.status, 200, page.body);
+  assert.match(page.body, /<title>Agent Blueprint Chat<\/title>/);
+  assert.match(page.body, /class="brand"[^>]*>[^\n]*<span>Agent Blueprint Chat<\/span>/);
+  assert.match(page.body, /<h2>[^<]+<\/h2>/);
+  assert.match(page.headers['set-cookie'][0], /HttpOnly; SameSite=Lax/);
+  const nonce = /'nonce-([^']+)'/.exec(page.headers['content-security-policy'])[1];
+  const inlineScripts = [...page.body.matchAll(/<script\b([^>]*)>([^<]+)<\/script>/g)];
+  assert.ok(inlineScripts.length > 0);
+  assert.ok(inlineScripts.every(match => match[1].includes(`nonce="${nonce}"`)));
+  const stylesheet = page.body.match(/<link\b[^>]*rel="stylesheet"[^>]*href="([^"\s]*\/styles\.css[^"\s]*)"/);
+  assert.ok(stylesheet, 'The document must link directly to the application stylesheet.');
+  headers.Accept = 'text/css,*/*;q=0.1';
+  const css = await request(stylesheet[1].replaceAll('&amp;', '&'));
+  delete headers.Accept;
+  assert.equal(css.status, 200);
+  assert.match(css.headers['content-type'], /^text\/css\b/);
+  assert.match(css.body, /\.sidebar\s*\{/);
+  const canonical = await request('/?agent=example', undefined, headers.Host.replace('localhost', '127.0.0.1'));
+  assert.equal(canonical.status, 302);
+  assert.equal(canonical.headers.location, `http://${headers.Host}/?agent=example`);
+  headers.Cookie = page.headers['set-cookie'][0].split(';')[0];
+
+  const state = await request('/api/state');
+  assert.equal(state.status, 200);
+  assert.ok(Array.isArray(JSON.parse(state.body).agents));
+  assert.equal(state.headers['set-cookie'], undefined);
+  const callback = await request('/auth/callback?state=invalid');
+  assert.equal(callback.status, 303);
+  assert.equal(callback.headers.location, '/?auth=state');
+  const secretError = await request('/?auth=token&code=AADSTS7000218');
+  assert.match(secretError.body, /Microsoft Entra expects a client secret/);
+  const invalidAgent = await request('/api/agents', { endpointUrl: 'not a URL' });
+  assert.equal(invalidAgent.status, 400);
+  assert.match(JSON.parse(invalidAgent.body).error, /Responses API endpoint URL/);
+  const missingAgent = await request('/api/agents/update', { agentId: 'missing' });
+  assert.equal(missingAgent.status, 404);
+  assert.equal(JSON.parse(missingAgent.body).error, 'Agent not found.');
+  assert.equal((await request('/app/.server/runtime.js')).status, 403);
+  assert.equal((await request('/.env.example')).status, 403);
+  assert.ok([403, 404].includes((await request('/agents.registered.json')).status));
+});
