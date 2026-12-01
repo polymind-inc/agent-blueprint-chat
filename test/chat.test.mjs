@@ -117,8 +117,8 @@ async function signIn(request, mock, agentId) {
   assert.equal(result.response.headers.get('location'), `/?agent=${agentId ?? ''}`);
 }
 
-function start(fetcher, registryPath, clientId, tenantId, clientSecret) {
-  const chat = createChatService({ fetcher, registryPath, clientId, tenantId, clientSecret });
+function start(fetcher, registryPath, clientId, tenantId, clientSecret, logger) {
+  const chat = createChatService({ fetcher, registryPath, clientId, tenantId, clientSecret, logger });
   return () => {
     let cookie;
     return async (path, payload, requestOrigin = origin) => {
@@ -576,4 +576,67 @@ test('A2A v1 uses Prompt task and context IDs while Hosted calls stay single-tur
     [undefined, undefined], ['ctx-1', 'task-1'], ['ctx-1', undefined], ['ctx-1', undefined],
     [undefined, undefined], [undefined, undefined], ['ctx-message', undefined], [undefined, undefined], [undefined, undefined],
   ]);
+});
+
+function recordingLogger() {
+  const entries = { error: [], warn: [] };
+  return { entries, error: message => entries.error.push(message), warn: message => entries.warn.push(message) };
+}
+
+test('unexpected Entra and Foundry failures are logged without response bodies and keep distinct messages', async () => {
+  const registration = responsesRegistration('logged-agent');
+  let entraDown = true;
+  const mock = mockEntra(async () => new Response('gateway-body-text', { status: 200, headers: { 'content-type': 'application/json' } }), () => {
+    if (entraDown) throw new TypeError('fetch failed', { cause: new Error('getaddrinfo ENOTFOUND login.microsoftonline.com') });
+  });
+  const logger = recordingLogger();
+  const request = start(mock.fetcher, undefined, entra.clientId, undefined, 'client-secret-value', logger)();
+  await request('/api/state');
+  const agent = await addAgent(request, registration);
+  await signIn(request, mock, agent.id);
+
+  const entraFailure = await request('/api/chat', { agentId: agent.id, message: 'Hello' });
+  assert.equal(entraFailure.response.status, 502);
+  assert.match(entraFailure.data.error, /^Could not reach Microsoft Entra ID\./);
+  assert.equal(logger.entries.error.length, 1);
+  assert.match(logger.entries.error[0], /fetch failed[\s\S]*Caused by: Error: getaddrinfo ENOTFOUND/);
+
+  entraDown = false;
+  const foundryFailure = await request('/api/chat', { agentId: agent.id, message: 'Hello again' });
+  assert.equal(foundryFailure.response.status, 502);
+  assert.match(foundryFailure.data.error, /^Could not reach Foundry\./);
+  assert.equal(logger.entries.error.length, 2);
+  assert.match(logger.entries.error[1], /SyntaxError: The response was not valid JSON\./);
+  for (const entry of logger.entries.error) {
+    assert.doesNotMatch(entry, /gateway-body-text|client-secret-value|token-api:/);
+  }
+});
+
+test('the registry keeps unusable entries on disk and reports files it cannot read', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'foundry-invalid-registry-'));
+  const registryPath = join(directory, 'agents.registered.json');
+  t.after(() => { unlinkSync(registryPath); rmdirSync(directory); });
+  const valid = { ...responsesRegistration('valid'), id: `local-${randomUUID()}` };
+  const broken = { ...responsesRegistration('broken'), id: `local-${randomUUID()}`, endpointUrl: 'https://example.com/responses' };
+  const foreign = { id: 'file-configured' };
+  writeFileSync(registryPath, JSON.stringify({ agents: [valid, broken, foreign] }));
+
+  const logger = recordingLogger();
+  const request = start(() => assert.fail('No upstream call is necessary'), registryPath, undefined, undefined, undefined, logger)();
+  assert.deepEqual((await request('/api/state')).data.agents.map(agent => agent.id), [valid.id]);
+  assert.equal(logger.entries.warn.length, 1);
+  assert.match(logger.entries.warn[0], /Skipped 1 invalid agent registration/);
+  const added = await addAgent(request, responsesRegistration('added'));
+  const stored = JSON.parse(readFileSync(registryPath, 'utf8')).agents;
+  assert.deepEqual(stored.map(agent => agent.id), [valid.id, added.id, broken.id, foreign.id]);
+  assert.deepEqual(stored.find(agent => agent.id === broken.id), broken);
+
+  for (const [content, message] of [
+    ['{ "agents": [', /not valid JSON/], ['{}', /must contain an "agents" array/], ['null', /must contain an "agents" array/],
+    [JSON.stringify([valid, valid]), /duplicate agent IDs/],
+  ]) {
+    writeFileSync(registryPath, content);
+    assert.throws(() => createChatService({ registryPath, logger }), { message });
+    assert.equal(readFileSync(registryPath, 'utf8'), content);
+  }
 });

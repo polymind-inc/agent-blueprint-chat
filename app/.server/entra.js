@@ -22,6 +22,13 @@ export function normalizeTenantId(value) {
   return value.trim().toLowerCase();
 }
 
+function entraError(error) {
+  if (error instanceof RequestError) return error;
+  return error?.name === 'TimeoutError'
+    ? new RequestError(504, 'Microsoft Entra ID did not respond in time. Try again.', undefined, { cause: error })
+    : new RequestError(502, 'Could not reach Microsoft Entra ID. Check the network connection and the tenant ID.', undefined, { cause: error });
+}
+
 function hasAccessToken(token) {
   return typeof token.access_token === 'string' && token.access_token &&
     token.token_type?.toLowerCase() === 'bearer' && Number.isFinite(Number(token.expires_in)) && Number(token.expires_in) > 0;
@@ -52,12 +59,17 @@ export function createEntraClient({ clientId, redirectUri, fetcher, tenantId, cl
   async function requestToken(tenant, fields) {
     const body = new URLSearchParams({ client_id: clientId, ...fields });
     if (clientSecret) body.set('client_secret', clientSecret);
-    const response = await fetcher(endpoint(tenant, 'token'), {
-      method: 'POST', body,
-      redirect: 'error', signal: AbortSignal.timeout(20_000),
-    });
-    const token = await response.json();
-    return { ok: response.ok, token };
+    try {
+      const response = await fetcher(endpoint(tenant, 'token'), {
+        method: 'POST', body,
+        redirect: 'error', signal: AbortSignal.timeout(20_000),
+      });
+      const token = await response.json();
+      if (!token || typeof token !== 'object') throw new TypeError('The token response is not a JSON object.');
+      return { ok: response.ok, token };
+    } catch (error) {
+      throw entraError(error);
+    }
   }
 
   async function validateIdentity(jwt, pending) {
@@ -79,9 +91,15 @@ export function createEntraClient({ clientId, redirectUri, fetcher, tenantId, cl
     }
 
     const discovery = `${authority}/${tenantId ?? 'organizations'}/discovery/v2.0/keys`;
-    const response = await fetcher(discovery, { redirect: 'error', signal: AbortSignal.timeout(10_000) });
-    if (!response.ok) throw new Error('Entra signing keys unavailable');
-    const { keys } = await response.json();
+    let keys;
+    try {
+      const response = await fetcher(discovery, { redirect: 'error', signal: AbortSignal.timeout(10_000) });
+      if (!response.ok) throw new Error(`Entra signing keys returned HTTP ${response.status}`);
+      ({ keys } = await response.json());
+      if (!Array.isArray(keys)) throw new TypeError('The signing key response does not contain a keys array.');
+    } catch (error) {
+      throw entraError(error);
+    }
     const key = keys.find(item => item.kid === header.kid && item.kty === 'RSA' && item.use === 'sig' &&
       item.issuer?.replace('{tenantid}', claims.tid) === claims.iss);
     if (!key || !verify('RSA-SHA256', Buffer.from(segments.slice(0, 2).join('.')),

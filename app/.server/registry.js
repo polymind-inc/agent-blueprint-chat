@@ -22,24 +22,49 @@ function saveRegistry(path, registry) {
   }
 }
 
-export function loadAgentRegistry(registryPath) {
+function parseRegistry(registryPath, stored) {
+  // Refuse to start rather than overwrite a file that cannot be read back.
+  const fix = `Fix or remove ${registryPath}, then restart the app.`;
+  let saved;
+  try {
+    saved = JSON.parse(stored);
+  } catch {
+    throw new Error(`The agent registry is not valid JSON. ${fix}`);
+  }
+  const entries = Array.isArray(saved) ? saved : saved?.agents;
+  if (!Array.isArray(entries)) throw new Error(`The agent registry must contain an "agents" array. ${fix}`);
+  return entries;
+}
+
+export function loadAgentRegistry(registryPath, logger = console) {
   const stored = registryPath ? readOptionalFile(registryPath) : undefined;
-  const saved = stored === undefined ? [] : JSON.parse(stored);
-  const entries = Array.isArray(saved) ? saved : saved.agents;
+  const entries = stored === undefined ? [] : parseRegistry(registryPath, stored);
   const agents = new Map();
-  const legacyRegistrations = [];
+  // Entries the app cannot use are kept on disk unchanged so that saving never discards them.
+  const retained = [];
+  let invalid = 0;
   for (const entry of entries) {
-    const { id } = entry;
-    if (typeof id !== 'string' || !/^local-[0-9a-f-]{36}$/.test(id)) continue;
-    if (isFoundryResourceScope(entry.scope)) {
-      legacyRegistrations.push(entry);
+    const id = entry?.id;
+    if (typeof id !== 'string' || !/^local-[0-9a-f-]{36}$/.test(id) || isFoundryResourceScope(entry.scope)) {
+      retained.push(entry);
       continue;
     }
-    if (agents.has(id)) throw new Error('agents.registered.json contains duplicate agent IDs.');
-    agents.set(id, normalizeAgent(entry, id));
+    if (agents.has(id) || retained.some(other => other?.id === id)) {
+      throw new Error(`The agent registry contains duplicate agent IDs. Fix or remove ${registryPath}, then restart the app.`);
+    }
+    try {
+      agents.set(id, normalizeAgent(entry, id));
+    } catch (error) {
+      if (!(error instanceof RequestError)) throw error;
+      invalid++;
+      retained.push(entry);
+    }
+  }
+  if (invalid) {
+    logger.warn(`Skipped ${invalid} invalid agent registration(s) in ${registryPath}. They remain in the file unchanged.`);
   }
   const save = next => {
-    if (registryPath) saveRegistry(registryPath, { agents: [...next.values(), ...legacyRegistrations] });
+    if (registryPath) saveRegistry(registryPath, { agents: [...next.values(), ...retained] });
   };
   return { agents, save };
 }

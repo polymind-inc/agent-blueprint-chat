@@ -183,6 +183,9 @@ main {
 .reply-table table { width: 100%; border-collapse: collapse; }
 .reply-table :is(th, td) { padding: .42em .7em; border: 1px solid var(--border); text-align: start; }
 .reply-table th { background: #e7ebf8; }
+.reply-table :is(th, td).align-left { text-align: left; }
+.reply-table :is(th, td).align-center { text-align: center; }
+.reply-table :is(th, td).align-right { text-align: right; }
 .reply-markdown > :first-child { margin-top: 0; }
 .reply-markdown > :last-child { margin-bottom: 0; }
 .reply-tools { margin-top: 9px; padding-top: 7px; border-top: 1px solid var(--border); color: #414666; font-size: 12px; overflow-wrap: anywhere; }

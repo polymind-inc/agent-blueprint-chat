@@ -72,3 +72,18 @@ test('framework development serves server-rendered HTML, session cookies and res
   assert.equal((await request('/.env.example')).status, 403);
   assert.ok([403, 404].includes((await request('/agents.registered.json')).status));
 });
+
+test('server-rendered Markdown tables keep column alignment without inline styles', async t => {
+  const vite = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
+  t.after(() => vite.close());
+  const [{ AgentReply }, { createElement }, { renderToString }] = await Promise.all([
+    vite.ssrLoadModule('/app/components/AgentReply.jsx'), import('react'), import('react-dom/server'),
+  ]);
+  const text = ['| L | C | R | N |', '| :- | :-: | -: | - |', '| 1 | 2 | 3 | 4 |'].join('\n');
+  const html = renderToString(createElement(AgentReply, { text }));
+  assert.doesNotMatch(html, /style=/);
+  for (const align of ['left', 'center', 'right']) {
+    assert.equal(html.match(new RegExp(`class="align-${align}"`, 'g'))?.length, 2, html);
+  }
+  assert.match(html, /<td>4<\/td>/);
+});

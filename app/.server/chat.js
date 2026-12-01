@@ -4,7 +4,7 @@ import { appName } from '../name.js';
 import { startDebugRun } from './debug.js';
 import { createEntraClient, normalizeClientId, normalizeTenantId } from './entra.js';
 import { invokeAgent, normalizeAgent } from './foundry.js';
-import { privateHeaders, readJson, RequestError } from './http.js';
+import { logServerError, privateHeaders, readJson, RequestError } from './http.js';
 import { loadAgentRegistry } from './registry.js';
 
 const localOrigin = 'http://localhost:4317';
@@ -13,6 +13,8 @@ const sessionLifetime = 8 * 60 * 60_000;
 
 const randomId = () => randomBytes(32).toString('base64url');
 const emptyThread = () => ({ messages: [] });
+const sessionCookiePattern = new RegExp(`(?:^|; *)${cookieName}=([A-Za-z0-9_-]{43})(?:;|$)`);
+const sessionCookie = req => sessionCookiePattern.exec(req.headers.get('cookie') ?? '')?.[1];
 
 function agentState({ id, name, protocol, endpointUrl, scope }, thread, signedIn) {
   return { id, name, protocol, endpointUrl, scope, singleTurn: thread?.singleTurn ?? false,
@@ -20,27 +22,31 @@ function agentState({ id, name, protocol, endpointUrl, scope }, thread, signedIn
     debugEnabled: thread?.debugEnabled ?? false, debugRuns: thread?.debugRuns ?? [] };
 }
 
-function errorResponse(error, headers, debugRuns) {
-  if (error instanceof RequestError) {
-    return Response.json({ error: error.message, requestId: error.requestId, debugRuns }, { status: error.status, headers });
-  }
-  if (error?.name === 'TimeoutError') {
-    return Response.json({ error: 'The agent did not respond in time.', debugRuns }, { status: 504, headers });
-  }
-  return Response.json({ error: 'Could not reach Foundry. Check the connection settings.', debugRuns }, { status: 502, headers });
-}
-
 const mutations = new Set(['agents', 'agents/update', 'agents/delete', 'login', 'logout', 'reset', 'chat', 'debug']);
 
 export function createChatService({
   fetcher = fetch, registryPath, clientId: configuredClientId, tenantId: configuredTenantId,
-  clientSecret, origin = localOrigin,
+  clientSecret, origin = localOrigin, logger = console,
 } = {}) {
   const sessions = new Map();
   const clientId = normalizeClientId(configuredClientId);
   const tenantId = normalizeTenantId(configuredTenantId);
   const entra = clientId && createEntraClient({ clientId, tenantId, clientSecret, redirectUri: `${origin}/auth/callback`, fetcher });
-  const { agents, save } = loadAgentRegistry(registryPath);
+  const { agents, save } = loadAgentRegistry(registryPath, logger);
+
+  function errorResponse(error, headers, debugRuns, privateValues = []) {
+    const secrets = [clientSecret, ...privateValues];
+    if (error instanceof RequestError) {
+      if (error.cause) logServerError(logger, appName, error, secrets);
+      return Response.json({ error: error.message, requestId: error.requestId, debugRuns }, { status: error.status, headers });
+    }
+    if (error?.name === 'TimeoutError') {
+      return Response.json({ error: 'The agent did not respond in time.', debugRuns }, { status: 504, headers });
+    }
+    // Network failures and unexpected exceptions both land here, so keep the cause in the server log.
+    logServerError(logger, `${appName} request failed`, error, secrets);
+    return Response.json({ error: 'Could not reach Foundry. Check the connection settings and the server log.', debugRuns }, { status: 502, headers });
+  }
 
   function stateFor(session) {
     return {
@@ -116,7 +122,7 @@ export function createChatService({
       headers.set('Location', location);
       return new Response(null, { status: 303, headers });
     };
-    const cookie = /(?:^|; *)foundry_chat=([A-Za-z0-9_-]{43})(?:;|$)/.exec(req.headers.get('cookie') ?? '')?.[1];
+    const cookie = sessionCookie(req);
     const now = Date.now();
     for (const [id, session] of sessions) {
       if (session.expiresAt <= now) sessions.delete(id);
@@ -170,7 +176,8 @@ export function createChatService({
         if (typeof token.refresh_token === 'string' && token.refresh_token) session.refreshToken = token.refresh_token;
         finishConsent('succeeded');
         return redirect(back);
-      } catch {
+      } catch (error) {
+        logServerError(logger, `${appName} could not complete Microsoft Entra sign-in`, error, [clientSecret, code, cookie]);
         finishConsent('failed');
         return redirect(`${back}&auth=token`);
       } finally {
@@ -295,8 +302,9 @@ export function createChatService({
         delete thread.accessToken;
         delete thread.tokenExpiresAt;
       }
-      debug?.finish(error?.name === 'TimeoutError' ? 'timeout' : 'failed');
-      return errorResponse(error, headers, diagnostics);
+      const timedOut = error?.name === 'TimeoutError' || error?.cause?.name === 'TimeoutError';
+      debug?.finish(timedOut ? 'timeout' : 'failed');
+      return errorResponse(error, headers, diagnostics, privateValues);
     } finally {
       thread.busy = false;
     }
@@ -307,7 +315,7 @@ export function createChatService({
     try {
       return await handle(request, operation, headers);
     } catch (error) {
-      return errorResponse(error, headers);
+      return errorResponse(error, headers, undefined, [sessionCookie(request)]);
     }
   };
 }

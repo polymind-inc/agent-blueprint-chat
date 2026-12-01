@@ -1,9 +1,27 @@
 export class RequestError extends Error {
-  constructor(status, message, requestId) {
-    super(message);
+  constructor(status, message, requestId, options) {
+    super(message, options);
     this.status = status;
     this.requestId = requestId;
   }
+}
+
+function describeError(error) {
+  // JSON parse errors can quote part of the upstream response body, so omit their messages.
+  if (error?.name === 'SyntaxError') return 'SyntaxError: The response was not valid JSON.';
+  return error?.stack ?? `${error?.name ?? 'Error'}: ${error?.message ?? String(error)}`;
+}
+
+// Logs an unexpected server error without request URLs, response bodies or the supplied secrets.
+export function logServerError(logger, context, error, privateValues = []) {
+  let text = describeError(error);
+  for (let cause = error?.cause, depth = 0; cause && depth < 4; cause = cause.cause, depth++) {
+    text += `\nCaused by: ${describeError(cause)}`;
+  }
+  for (const secret of privateValues) {
+    if (typeof secret === 'string' && secret) text = text.replaceAll(secret, '[redacted]');
+  }
+  logger.error(`${context}: ${text}`);
 }
 
 export function privateHeaders() {
