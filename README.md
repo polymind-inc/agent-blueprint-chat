@@ -96,3 +96,7 @@ npm run build
 ```
 
 The server binds to loopback for local development. Keep `.env.local`, client secrets, and Agent registrations out of version control. The project tracks `.env.example` as a blank configuration template.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).

@@ -1,5 +1,6 @@
 {
   "name": "agent-blueprint-chat",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "engines": {
