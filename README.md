@@ -39,7 +39,7 @@ ENTRA_TENANT_ID=<directory-tenant-id>
 ENTRA_CLIENT_SECRET=
 ```
 
-Both `npm run dev` and `npm start` read `.env` and `.env.local`. When the same setting appears in both, `.env.local` takes precedence. Shell environment variables take precedence over both files. To use a different port, set the `PORT` environment variable before starting the server and use that port in your localhost redirect URI.
+Both `npm run dev` and `npm start` read `.env` and `.env.local`. When the same setting appears in both, `.env.local` takes precedence. `npm run dev` also reads `.env.development` and `.env.development.local`, which take precedence over the other files; `npm start` ignores them, so keep settings you need in both modes in `.env.local`. Shell environment variables take precedence over all of these files. To use a different port, set the `PORT` environment variable before starting the server and use that port in your localhost redirect URI.
 
 See [Microsoft Entra redirect URI guidance](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url#localhost-exceptions) and the [authorization code flow reference](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow).
 

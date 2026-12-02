@@ -26,7 +26,7 @@ const mutations = new Set(['agents', 'agents/update', 'agents/delete', 'login', 
 
 export function createChatService({
   fetcher = fetch, registryPath, clientId: configuredClientId, tenantId: configuredTenantId,
-  clientSecret, origin = localOrigin, logger = console,
+  clientSecret, origin = localOrigin, logger = console, maxSessions = 1_000,
 } = {}) {
   const sessions = new Map();
   const clientId = normalizeClientId(configuredClientId);
@@ -58,6 +58,28 @@ export function createChatService({
 
   function setSessionCookie(headers, id) {
     headers.set('Set-Cookie', `${cookieName}=${id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${sessionLifetime / 1000}`);
+  }
+
+  function evictOldestSession() {
+    // Map order is creation order. Prefer evicting a session that nobody has signed in to.
+    let oldest;
+    for (const [id, session] of sessions) {
+      if (!session.identity) {
+        sessions.delete(id);
+        return;
+      }
+      oldest ??= id;
+    }
+    sessions.delete(oldest);
+  }
+
+  function createSession(headers) {
+    while (sessions.size >= maxSessions) evictOldestSession();
+    const id = randomId();
+    const session = { expiresAt: Date.now() + sessionLifetime, threads: new Map() };
+    sessions.set(id, session);
+    setSessionCookie(headers, id);
+    return session;
   }
 
   function beginAuth(session, agentId, identity, scope, debug) {
@@ -128,6 +150,12 @@ export function createChatService({
       if (session.expiresAt <= now) sessions.delete(id);
     }
     let session = sessions.get(cookie);
+    // Sliding expiration: extend an active session once half of its lifetime has passed,
+    // so the cookie is not reissued on every request.
+    if (session && session.expiresAt - now < sessionLifetime / 2) {
+      session.expiresAt = now + sessionLifetime;
+      setSessionCookie(headers, cookie);
+    }
 
     if (req.method === 'GET' && operation === 'callback') {
       const pending = session?.pending;
@@ -186,12 +214,7 @@ export function createChatService({
     }
 
     if ((req.method === 'GET' || req.method === 'HEAD') && operation === 'state') {
-      if (!session) {
-        const id = randomId();
-        session = { expiresAt: now + sessionLifetime, threads: new Map() };
-        sessions.set(id, session);
-        setSessionCookie(headers, id);
-      }
+      session ??= createSession(headers);
       return json(stateFor(session));
     }
 
@@ -209,10 +232,7 @@ export function createChatService({
     }
     if (operation === 'logout') {
       sessions.delete(cookie);
-      session = { expiresAt: now + sessionLifetime, threads: new Map() };
-      const id = randomId();
-      sessions.set(id, session);
-      setSessionCookie(headers, id);
+      session = createSession(headers);
       return json(stateFor(session));
     }
 

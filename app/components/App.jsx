@@ -26,6 +26,7 @@ export function App({ initialState, initialSearch }) {
   const messageInput = useRef(null);
   const navigating = useRef(false);
   const focusComposer = useRef(false);
+  const drafts = useRef(new Map());
   const agent = state.agents.find(item => item.id === selected);
   const canSend = Boolean(agent?.connected) && !busy;
   const messages = agent?.messages ?? noMessages;
@@ -54,9 +55,11 @@ export function App({ initialState, initialSearch }) {
   }, [canSend]);
 
   function select(item) {
+    // Keep unsent text per agent so switching agents does not discard it.
+    if (selected) drafts.current.set(selected, draft);
     setSelected(item?.id ?? null);
     setSearchParams(item ? { agent: item.id } : {}, { replace: true, preventScrollReset: true });
-    setDraft(item?.draft ?? '');
+    setDraft((item && drafts.current.get(item.id)) || item?.draft || '');
     setError('');
   }
 
@@ -105,7 +108,7 @@ export function App({ initialState, initialSearch }) {
   async function saveRegistration(payload, editing) {
     const data = editing ? { ...payload, agentId: editing.id } : payload;
     const { agent: saved } = await requestApi(editing ? 'agents/update' : 'agents', data);
-    if (editing) updateAgent(saved.id, { ...saved, draft: saved.draft });
+    if (editing) updateAgent(saved.id, saved);
     else setState(previous => ({ ...previous, agents: [...previous.agents, saved] }));
     setError('');
     if (!editing || !sameAgentConnection(editing, saved)) select(saved);
@@ -116,6 +119,7 @@ export function App({ initialState, initialSearch }) {
     const next = await requestApi('agents/delete', { agentId: editing.id });
     setState(next);
     select(next.agents[Math.min(index, next.agents.length - 1)]);
+    drafts.current.delete(editing.id);
   }
 
   async function resetConversation() {

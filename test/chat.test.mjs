@@ -640,3 +640,47 @@ test('the registry keeps unusable entries on disk and reports files it cannot re
     assert.equal(readFileSync(registryPath, 'utf8'), content);
   }
 });
+
+test('sessions slide while in use and the oldest anonymous session is evicted at the limit', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-01-01T00:00:00Z') });
+  const mock = mockEntra(() => assert.fail('No agent call is necessary'));
+  const chat = createChatService({ fetcher: mock.fetcher, clientId: entra.clientId, maxSessions: 3 });
+  const hour = 60 * 60_000;
+  const browser = () => {
+    let cookie;
+    const request = async (path, payload) => {
+      const headers = cookie ? { cookie } : {};
+      if (payload) Object.assign(headers, { origin, 'content-type': 'application/json' });
+      const operation = path.startsWith('/auth/callback') ? 'callback' : path.slice('/api/'.length);
+      const response = await chat(new Request(`${origin}${path}`, {
+        method: payload ? 'POST' : 'GET', headers, body: payload && JSON.stringify(payload),
+      }), operation);
+      const setCookie = response.headers.get('set-cookie');
+      cookie = setCookie?.split(';')[0] ?? cookie;
+      return { response, setCookie, data: response.headers.get('content-type')?.includes('json') ? await response.json() : undefined };
+    };
+    return request;
+  };
+
+  const user = browser();
+  assert.ok((await user('/api/state')).setCookie);
+  await signIn(user, mock);
+  t.mock.timers.tick(3 * hour);
+  assert.equal((await user('/api/state')).setCookie, null, 'A recently issued cookie is not reissued.');
+  t.mock.timers.tick(2 * hour);
+  assert.match((await user('/api/state')).setCookie, /Max-Age=28800/);
+  t.mock.timers.tick(7 * hour);
+  assert.equal((await user('/api/state')).data.account.name, 'Test User', 'Activity extends the 8-hour lifetime.');
+
+  const anonymous = browser();
+  await anonymous('/api/state');
+  await browser()('/api/state');
+  await browser()('/api/state');
+  assert.equal((await anonymous('/api/logout', {})).response.status, 401, 'The oldest anonymous session was evicted.');
+  assert.equal((await user('/api/state')).data.account.name, 'Test User', 'Signed-in sessions are evicted last.');
+
+  t.mock.timers.tick(9 * hour);
+  const expired = await user('/api/state');
+  assert.equal(expired.data.account, null);
+  assert.ok(expired.setCookie);
+});
