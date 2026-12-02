@@ -18,7 +18,7 @@ function saveRegistry(path, registry) {
     renameSync(temporary, path);
   } catch {
     try { unlinkSync(temporary); } catch { /* The temporary file may not exist. */ }
-    throw new RequestError(500, 'Could not save agent settings. Check write permissions for the local folder.');
+    throw new RequestError(500, 'Could not save agent settings. Check write permissions for the agent registry directory.');
   }
 }
 

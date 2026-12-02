@@ -29,8 +29,13 @@ export function createChatService({
   clientSecret, origin = localOrigin, logger = console, maxSessions = 1_000,
 } = {}) {
   const sessions = new Map();
+  const publicOrigin = new URL(origin);
+  const hosted = publicOrigin.protocol === 'https:';
   const clientId = normalizeClientId(configuredClientId);
   const tenantId = normalizeTenantId(configuredTenantId);
+  if (hosted && (!clientId || !tenantId || !clientSecret?.trim())) {
+    throw new Error('Set ENTRA_CLIENT_ID, ENTRA_TENANT_ID and ENTRA_CLIENT_SECRET for HTTPS hosting.');
+  }
   const entra = clientId && createEntraClient({ clientId, tenantId, clientSecret, redirectUri: `${origin}/auth/callback`, fetcher });
   const { agents, save } = loadAgentRegistry(registryPath, logger);
 
@@ -49,15 +54,18 @@ export function createChatService({
   }
 
   function stateFor(session) {
+    const registrationLocked = hosted && !session.identity;
     return {
-      agents: [...agents.values()].map(agent => agentState(agent, session.threads.get(agent.id), Boolean(session.identity))),
+      agents: registrationLocked ? [] : [...agents.values()].map(agent => agentState(agent, session.threads.get(agent.id), Boolean(session.identity))),
+      registrationLocked,
       signInAvailable: Boolean(entra),
       account: session.identity ? { name: session.identity.name } : null,
     };
   }
 
   function setSessionCookie(headers, id) {
-    headers.set('Set-Cookie', `${cookieName}=${id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${sessionLifetime / 1000}`);
+    const secure = hosted ? '; Secure' : '';
+    headers.set('Set-Cookie', `${cookieName}=${id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${sessionLifetime / 1000}${secure}`);
   }
 
   function evictOldestSession() {
@@ -136,8 +144,8 @@ export function createChatService({
   async function handle(req, operation, headers) {
     const url = new URL(req.url);
     const host = req.headers.get('host') ?? url.host;
-    if (host !== new URL(origin).host || url.origin !== origin || (req.method === 'POST' && req.headers.get('origin') !== origin)) {
-      throw new RequestError(403, 'Open the app on localhost to perform this action.');
+    if (host !== publicOrigin.host || url.origin !== origin || (req.method === 'POST' && req.headers.get('origin') !== origin)) {
+      throw new RequestError(403, 'Open the app at its configured URL to perform this action.');
     }
     const json = (body, status = 200) => Response.json(body, { status, headers });
     const redirect = location => {
@@ -235,6 +243,8 @@ export function createChatService({
       session = createSession(headers);
       return json(stateFor(session));
     }
+
+    if (hosted && !session.identity) throw new RequestError(401, `Sign in to ${appName}.`);
 
     if (operation.startsWith('agents')) {
       const creating = operation === 'agents';

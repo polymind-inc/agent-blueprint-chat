@@ -1,6 +1,27 @@
 # Agent Blueprint Chat
 
-Agent Blueprint Chat is a local chat UI for testing Microsoft Foundry agents that use **Agent Blueprint** authorization. It supports Responses API v1 and A2A v1.0, with Microsoft Entra ID sign-in and a per-agent debug panel.
+Agent Blueprint Chat is a chat UI for testing Microsoft Foundry agents that use **Agent Blueprint** authorization. It supports Responses API v1 and A2A v1.0, with Microsoft Entra ID sign-in and a per-agent debug panel.
+
+## Deploy to Azure
+
+[![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fpolymind-inc%2Fagent-blueprint-chat%2Fmaster%2Fazuredeploy.json)
+
+The [ARM template](azuredeploy.json), generated from [`azuredeploy.bicep`](azuredeploy.bicep), creates an [Azure Container Apps Express](https://learn.microsoft.com/en-us/azure/container-apps/express-overview) environment and app with public HTTPS ingress. It keeps one replica running to preserve in-memory sessions between requests. The replica uses consumption-based compute.
+
+1. In Microsoft Entra ID, create a single-tenant app registration and a client secret. Copy the **Directory (tenant) ID**, **Application (client) ID**, and client secret **Value**.
+2. Select **Deploy to Azure**, choose a subscription and resource group, and select an Express-supported region. Enter the three Entra values, then select **Review + create**. **Container Image** defaults to the project's public GitHub Container Registry image. You can specify another public `linux/amd64` image or pin a build by tag or digest.
+3. In the completed deployment's **Outputs**, copy `entraRedirectUri`. In the Entra app registration, open **Authentication** and add that URI to the **Web** platform.
+4. Open `webAppUrl` from the deployment outputs, sign in, and [connect a Foundry agent](#connect-a-foundry-agent).
+
+### Agent registrations
+
+Signed-in users in the configured tenant share and can edit the app's agent registrations. The container writes `/data/agents.registered.json` to its writable filesystem. With the default Express deployment, registrations are lost when the container is replaced or restarted. Chat history and diagnostics are scoped to each browser session and also clear when the process restarts.
+
+On a host that supports persistent volumes, mount a writable directory at `/data`, or point `AGENT_REGISTRY_DIR` to the mount location. Express supports temporary `EmptyDir` volumes. Azure Files mounts require standard Container Apps. [Container Apps storage mounts](https://learn.microsoft.com/en-us/azure/container-apps/storage-mounts).
+
+### Publish an image
+
+Maintainers can run [**Publish container image**](.github/workflows/publish-image.yml) on `master` to build the [`Dockerfile`](Dockerfile) and publish `latest` and `sha-<commit>` tags to GitHub Container Registry. For the default image to work with the button, set the package visibility to **Public** after its first publish. To update an existing deployment, set its image to the new `sha-<commit>` tag. [GitHub package visibility](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).
 
 ## Quick start
 
@@ -40,6 +61,8 @@ ENTRA_CLIENT_SECRET=
 ```
 
 Both `npm run dev` and `npm start` read `.env` and `.env.local`. When the same setting appears in both, `.env.local` takes precedence. `npm run dev` also reads `.env.development` and `.env.development.local`, which take precedence over the other files; `npm start` ignores them, so keep settings you need in both modes in `.env.local`. Shell environment variables take precedence over all of these files. To use a different port, set the `PORT` environment variable before starting the server and use that port in your localhost redirect URI.
+
+Local runs save `agents.registered.json` in the working directory. Set `AGENT_REGISTRY_DIR` to use another existing writable directory.
 
 See [Microsoft Entra redirect URI guidance](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url#localhost-exceptions) and the [authorization code flow reference](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow).
 
@@ -83,7 +106,7 @@ When a Responses API reply includes tool-call items, expand **Tool activity** to
 
 ## Development and data handling
 
-The app uses React, React Router Framework Mode, and Vite. The built server uses the React Router adapter for Express. Browser UI, API routes, and the Entra callback share the same localhost origin.
+The app uses React, React Router Framework Mode, and Vite. The built server uses the React Router adapter for Express. Browser UI, API routes, and the Entra callback share the same origin.
 
 See the [contribution guide](CONTRIBUTING.md) for local checks and pull requests.
 

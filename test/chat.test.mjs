@@ -117,16 +117,16 @@ async function signIn(request, mock, agentId) {
   assert.equal(result.response.headers.get('location'), `/?agent=${agentId ?? ''}`);
 }
 
-function start(fetcher, registryPath, clientId, tenantId, clientSecret, logger) {
-  const chat = createChatService({ fetcher, registryPath, clientId, tenantId, clientSecret, logger });
+function start(fetcher, registryPath, clientId, tenantId, clientSecret, logger, appOrigin = origin) {
+  const chat = createChatService({ fetcher, registryPath, clientId, tenantId, clientSecret, logger, origin: appOrigin });
   return () => {
     let cookie;
-    return async (path, payload, requestOrigin = origin) => {
+    return async (path, payload, requestOrigin = appOrigin) => {
       const headers = {};
       if (cookie) headers.cookie = cookie;
       if (payload) Object.assign(headers, { origin: requestOrigin, 'content-type': 'application/json' });
       const operation = path.startsWith('/auth/callback') ? 'callback' : path.slice('/api/'.length);
-      const request = new Request(`${origin}${path}`, { method: payload ? 'POST' : 'GET', headers, body: JSON.stringify(payload) });
+      const request = new Request(`${appOrigin}${path}`, { method: payload ? 'POST' : 'GET', headers, body: JSON.stringify(payload) });
       const response = await chat(request, operation);
       cookie = response.headers.get('set-cookie')?.split(';')[0] ?? cookie;
       const data = response.headers.get('content-type')?.includes('application/json') ? await response.json() : await response.text();
@@ -134,6 +134,42 @@ function start(fetcher, registryPath, clientId, tenantId, clientSecret, logger) 
     };
   };
 }
+
+test('HTTPS hosting keeps shared agent registrations behind tenant sign-in', async () => {
+  const appOrigin = 'https://chat.example.azurewebsites.net';
+  const clientSecret = 'test-client-secret';
+  assert.throws(() => createChatService({ origin: appOrigin, clientId: entra.clientId, clientSecret }), /ENTRA_TENANT_ID/);
+  const mock = mockEntra(() => assert.fail('Agent registration must not contact Foundry'));
+  const browser = start(mock.fetcher, undefined, entra.clientId, entra.tenantId, clientSecret, undefined, appOrigin);
+  const request = browser();
+  const initial = await request('/api/state');
+  assert.equal(initial.data.registrationLocked, true);
+  assert.match(initial.response.headers.get('set-cookie'), /; Secure(?:;|$)/);
+  assert.equal((await request('/api/login', {}, origin)).response.status, 403);
+  const registration = {
+    protocol: 'responses', scope: entra.clientId,
+    endpointUrl: 'https://example.services.ai.azure.com/api/projects/demo/agents/chat/endpoint/protocols/openai/responses',
+  };
+  assert.equal((await request('/api/agents', registration)).response.status, 401);
+
+  const { data: { authorizeUrl } } = await request('/api/login', {});
+  const redirectUri = `${appOrigin}/auth/callback`;
+  assert.equal(new URL(authorizeUrl).searchParams.get('redirect_uri'), redirectUri);
+  const callback = await request(mock.callback(authorizeUrl));
+  assert.match(callback.response.headers.get('set-cookie'), /; Secure(?:;|$)/);
+  assert.equal(mock.tokenCalls[0].body.get('redirect_uri'), redirectUri);
+  assert.equal(mock.tokenCalls[0].body.get('client_secret'), clientSecret);
+  const created = await request('/api/agents', registration);
+  assert.equal(created.response.status, 201);
+  assert.equal((await request('/api/state')).data.agents[0].id, created.data.agent.id);
+
+  const anonymous = browser();
+  assert.deepEqual((await anonymous('/api/state')).data.agents, []);
+  assert.equal((await anonymous('/api/agents/delete', { agentId: created.data.agent.id })).response.status, 401);
+  const { data: signedOut } = await request('/api/logout', {});
+  assert.equal(signedOut.registrationLocked, true);
+  assert.deepEqual(signedOut.agents, []);
+});
 
 test('a configured Entra tenant is used for sign-in and rejects another tenant', async () => {
   assert.throws(() => createChatService({ clientId: entra.clientId, tenantId: 'organizations' }), /ENTRA_TENANT_ID/);

@@ -1,0 +1,96 @@
+targetScope = 'resourceGroup'
+
+@description('Container app name. Use lowercase letters, numbers and single hyphens. Start with a letter and end with a letter or number.')
+@minLength(2)
+@maxLength(32)
+param containerAppName string = 'agent-chat-${uniqueString(resourceGroup().id)}'
+
+@description('Azure region that supports Container Apps Express.')
+param location string = resourceGroup().location
+
+@description('Public Linux amd64 container image. Use a versioned tag or digest to pin a specific build.')
+@minLength(1)
+param containerImage string = 'ghcr.io/polymind-inc/agent-blueprint-chat:latest'
+
+@description('Directory (tenant) ID of the Microsoft Entra app registration.')
+@minLength(36)
+@maxLength(36)
+param entraTenantId string
+
+@description('Application (client) ID of the Microsoft Entra app registration.')
+@minLength(36)
+@maxLength(36)
+param entraClientId string
+
+@description('Client secret Value for the Microsoft Entra Web app registration.')
+@secure()
+@minLength(1)
+param entraClientSecret string
+
+var targetPort = 4317
+var entraSecretName = 'entra-client-secret'
+
+resource expressEnvironment 'Microsoft.App/managedEnvironments@2026-07-01' = {
+  name: '${containerAppName}-env'
+  location: location
+  properties: {
+    environmentMode: 'Express'
+  }
+}
+
+resource containerApp 'Microsoft.App/containerApps@2026-07-01' = {
+  name: containerAppName
+  location: location
+  properties: {
+    environmentId: expressEnvironment.id
+    configuration: {
+      ingress: {
+        external: true
+        targetPort: targetPort
+        transport: 'http'
+        allowInsecure: false
+      }
+      secrets: [
+        {
+          name: entraSecretName
+          value: entraClientSecret
+        }
+      ]
+    }
+    template: {
+      containers: [
+        {
+          name: 'web'
+          image: containerImage
+          resources: {
+            cpu: json('0.5')
+            memory: '1Gi'
+          }
+          env: [
+            {
+              name: 'ENTRA_TENANT_ID'
+              value: entraTenantId
+            }
+            {
+              name: 'ENTRA_CLIENT_ID'
+              value: entraClientId
+            }
+            {
+              name: 'ENTRA_CLIENT_SECRET'
+              secretRef: entraSecretName
+            }
+          ]
+        }
+      ]
+      scale: {
+        minReplicas: 1
+        maxReplicas: 1
+      }
+    }
+  }
+}
+
+var appUrl = 'https://${containerApp.properties.configuration.ingress.fqdn}'
+
+output webAppUrl string = appUrl
+output entraRedirectUri string = '${appUrl}/auth/callback'

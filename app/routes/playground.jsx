@@ -6,7 +6,7 @@ export async function loader({ request }) {
   const url = new URL(request.url);
   const canonical = new URL(appOrigin);
   // Keep the browser session and the registered Entra callback on localhost.
-  if (url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === canonical.port) {
+  if (canonical.hostname === 'localhost' && url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === canonical.port) {
     canonical.search = url.search;
     return redirect(canonical.href, { status: 302, headers: { 'Cache-Control': 'no-store' } });
   }

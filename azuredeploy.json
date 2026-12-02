@@ -1,0 +1,141 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "_generator": {
+      "name": "bicep",
+      "version": "0.49.2.45890",
+      "templateHash": "5579636544550963542"
+    }
+  },
+  "parameters": {
+    "containerAppName": {
+      "type": "string",
+      "defaultValue": "[format('agent-chat-{0}', uniqueString(resourceGroup().id))]",
+      "minLength": 2,
+      "maxLength": 32,
+      "metadata": {
+        "description": "Container app name. Use lowercase letters, numbers and single hyphens. Start with a letter and end with a letter or number."
+      }
+    },
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": {
+        "description": "Azure region that supports Container Apps Express."
+      }
+    },
+    "containerImage": {
+      "type": "string",
+      "defaultValue": "ghcr.io/polymind-inc/agent-blueprint-chat:latest",
+      "minLength": 1,
+      "metadata": {
+        "description": "Public Linux amd64 container image. Use a versioned tag or digest to pin a specific build."
+      }
+    },
+    "entraTenantId": {
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "metadata": {
+        "description": "Directory (tenant) ID of the Microsoft Entra app registration."
+      }
+    },
+    "entraClientId": {
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "metadata": {
+        "description": "Application (client) ID of the Microsoft Entra app registration."
+      }
+    },
+    "entraClientSecret": {
+      "type": "securestring",
+      "minLength": 1,
+      "metadata": {
+        "description": "Client secret Value for the Microsoft Entra Web app registration."
+      }
+    }
+  },
+  "variables": {
+    "targetPort": 4317,
+    "entraSecretName": "entra-client-secret"
+  },
+  "resources": [
+    {
+      "type": "Microsoft.App/managedEnvironments",
+      "apiVersion": "2026-07-01",
+      "name": "[format('{0}-env', parameters('containerAppName'))]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "environmentMode": "Express"
+      }
+    },
+    {
+      "type": "Microsoft.App/containerApps",
+      "apiVersion": "2026-07-01",
+      "name": "[parameters('containerAppName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "environmentId": "[resourceId('Microsoft.App/managedEnvironments', format('{0}-env', parameters('containerAppName')))]",
+        "configuration": {
+          "ingress": {
+            "external": true,
+            "targetPort": "[variables('targetPort')]",
+            "transport": "http",
+            "allowInsecure": false
+          },
+          "secrets": [
+            {
+              "name": "[variables('entraSecretName')]",
+              "value": "[parameters('entraClientSecret')]"
+            }
+          ]
+        },
+        "template": {
+          "containers": [
+            {
+              "name": "web",
+              "image": "[parameters('containerImage')]",
+              "resources": {
+                "cpu": "[json('0.5')]",
+                "memory": "1Gi"
+              },
+              "env": [
+                {
+                  "name": "ENTRA_TENANT_ID",
+                  "value": "[parameters('entraTenantId')]"
+                },
+                {
+                  "name": "ENTRA_CLIENT_ID",
+                  "value": "[parameters('entraClientId')]"
+                },
+                {
+                  "name": "ENTRA_CLIENT_SECRET",
+                  "secretRef": "[variables('entraSecretName')]"
+                }
+              ]
+            }
+          ],
+          "scale": {
+            "minReplicas": 1,
+            "maxReplicas": 1
+          }
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.App/managedEnvironments', format('{0}-env', parameters('containerAppName')))]"
+      ]
+    }
+  ],
+  "outputs": {
+    "webAppUrl": {
+      "type": "string",
+      "value": "[format('https://{0}', reference(resourceId('Microsoft.App/containerApps', parameters('containerAppName')), '2026-07-01').configuration.ingress.fqdn)]"
+    },
+    "entraRedirectUri": {
+      "type": "string",
+      "value": "[format('{0}/auth/callback', format('https://{0}', reference(resourceId('Microsoft.App/containerApps', parameters('containerAppName')), '2026-07-01').configuration.ingress.fqdn))]"
+    }
+  }
+}

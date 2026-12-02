@@ -1,0 +1,18 @@
+# Send only the inputs required to build and run the image.
+**
+!package.json
+!package-lock.json
+!.nvmrc
+!react-router.config.js
+!vite.config.js
+!app/
+!app/**
+!scripts/
+!scripts/start.js
+
+**/.env
+**/.env.*
+**/agents.registered.json
+**/agents.registered.json.*.tmp
+**/agents.local.json
+**/.npmrc

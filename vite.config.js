@@ -3,7 +3,7 @@ import { reactRouter } from '@react-router/dev/vite';
 
 export default defineConfig(({ command, mode }) => {
   if (command === 'serve') {
-    const names = ['ENTRA_CLIENT_ID', 'ENTRA_TENANT_ID', 'ENTRA_CLIENT_SECRET'];
+    const names = ['ENTRA_CLIENT_ID', 'ENTRA_TENANT_ID', 'ENTRA_CLIENT_SECRET', 'AGENT_REGISTRY_DIR'];
     const env = loadEnv(mode, process.cwd(), names);
     for (const name of names) {
       if (env[name] !== undefined) process.env[name] ??= env[name];

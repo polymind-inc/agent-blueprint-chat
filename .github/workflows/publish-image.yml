@@ -1,0 +1,48 @@
+name: Publish container image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency: publish-container-image
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build image
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker build --platform linux/amd64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$image:sha-$GITHUB_SHA" --tag "$image:latest" .
+      - name: Verify image startup
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:sha-$GITHUB_SHA"
+          container=$(docker run --detach --rm --publish 127.0.0.1:4317:4317 \
+            --env CONTAINER_APP_NAME=smoke --env CONTAINER_APP_ENV_DNS_SUFFIX=example.test \
+            --env CONTAINER_APP_PORT=4317 --env ENTRA_CLIENT_SECRET=test-only \
+            --env ENTRA_TENANT_ID=11111111-1111-1111-1111-111111111111 \
+            --env ENTRA_CLIENT_ID=22222222-2222-2222-2222-222222222222 "$image")
+          trap 'docker stop "$container" >/dev/null 2>&1 || true' EXIT
+          curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
+            --max-time 3 --header 'Host: smoke.example.test' http://127.0.0.1:4317/api/state |
+            jq -e '.registrationLocked == true'
+          docker exec "$container" test -w /data
+      - name: Publish to GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$image:sha-$GITHUB_SHA"
+          docker push "$image:latest"
