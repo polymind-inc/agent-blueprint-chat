@@ -24,9 +24,9 @@ export function Sidebar({ state, selectedAgentId, busy, onSelect, onAdd, onEdit,
   return (
     <aside className="sidebar">
       <div className="brand"><span className="brand-mark" aria-hidden="true">A</span><span>{appName}</span></div>
-      <button type="button" className="add-agent secondary" aria-haspopup="dialog" disabled={busy} onClick={onAdd}>
+      {onAdd && <button type="button" className="add-agent secondary" aria-haspopup="dialog" disabled={busy} onClick={onAdd}>
         <span className="add-icon" aria-hidden="true">+</span> Add agent
-      </button>
+      </button>}
       {state.agents.length > 0 && <nav className="agent-navigation" aria-label="Agents">
         <h2>Agents</h2>
         <div className="agents">

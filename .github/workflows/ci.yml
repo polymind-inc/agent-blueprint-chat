@@ -28,3 +28,12 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+      - name: Verify generated ARM template
+        if: runner.os == 'Linux'
+        env:
+          AZURE_BICEP_USE_BINARY_FROM_PATH: 'false'
+        run: |
+          git ls-files --error-unmatch azuredeploy.json
+          az bicep install --version v0.49.2
+          az bicep build --file azuredeploy.bicep
+          git diff --exit-code -- azuredeploy.json

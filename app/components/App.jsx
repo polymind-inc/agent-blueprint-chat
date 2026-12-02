@@ -198,7 +198,7 @@ export function App({ initialState, initialSearch }) {
   return (
     <>
       <Sidebar state={state} selectedAgentId={selected} busy={busy} onSelect={item => { if (item.id !== selected) select(item); }}
-        onAdd={add} onEdit={edit} onAccount={handleAccount} />
+        onAdd={state.registrationLocked ? undefined : add} onEdit={edit} onAccount={handleAccount} />
       <main className={home ? 'chat-home' : 'chat-thread'}>
         <header className="toolbar">
           <div>
@@ -212,7 +212,8 @@ export function App({ initialState, initialSearch }) {
           </div>}
         </header>
         <Conversation agent={agent} messages={pending ? [...messages, { role: 'user', text: pending }] : messages}
-          pending={pending} signInAvailable={state.signInAvailable} busy={busy} onAdd={add} onSignIn={handleAccount} />
+          pending={pending} signInAvailable={state.signInAvailable} busy={busy}
+          onAdd={state.registrationLocked ? undefined : add} onSignIn={handleAccount} />
         <footer className="composer-area">
           <div className="content">
             {error && <p className="error" role="alert">{error}</p>}

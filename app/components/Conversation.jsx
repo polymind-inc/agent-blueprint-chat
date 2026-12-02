@@ -4,6 +4,7 @@ import { ToolCallList } from './ToolCallList.jsx';
 
 export function Conversation({ agent, messages, pending, signInAvailable, busy, onAdd, onSignIn }) {
   const container = useRef(null);
+  const showAdd = !agent && onAdd;
   useLayoutEffect(() => {
     container.current.scrollTop = container.current.scrollHeight;
   }, [agent?.id, messages, pending]);
@@ -14,13 +15,13 @@ export function Conversation({ agent, messages, pending, signInAvailable, busy, 
         {messages.length === 0 && (
           <section className="empty">
             <span className="empty-mark" aria-hidden="true">A</span>
-            <h2>{!agent ? 'Add your first agent'
-              : agent.connected ? 'What would you like to ask?' : 'Sign in to start chatting'}</h2>
-            {!agent && <>
+            <h2>{showAdd ? 'Add your first agent'
+              : agent?.connected ? 'What would you like to ask?' : 'Sign in to start chatting'}</h2>
+            {showAdd && <>
               <p>Add a Microsoft Foundry Responses API or A2A endpoint to start a conversation.</p>
               <button type="button" className="primary empty-action" disabled={busy} aria-haspopup="dialog" onClick={onAdd}>Add agent</button>
             </>}
-            {agent && !agent.connected && (signInAvailable
+            {!showAdd && !agent?.connected && (signInAvailable
               ? <button type="button" className="primary empty-action" disabled={busy} onClick={onSignIn}>Sign in with Entra ID</button>
               : <p>Set <code>ENTRA_CLIENT_ID</code> in <code>.env.local</code> and restart the app.</p>)}
           </section>
