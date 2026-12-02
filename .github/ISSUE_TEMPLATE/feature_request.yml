@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest a change to Agent Blueprint Chat.
+body:
+  - type: textarea
+    id: use-case
+    attributes:
+      label: Use case
+      description: Describe what you are trying to do and what gets in the way.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Describe how you would like the app or workflow to behave.
+    validations:
+      required: true

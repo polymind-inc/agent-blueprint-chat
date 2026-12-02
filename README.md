@@ -85,6 +85,8 @@ When a Responses API reply includes tool-call items, expand **Tool activity** to
 
 The app uses React, React Router Framework Mode, and Vite. The built server uses the React Router adapter for Express. Browser UI, API routes, and the Entra callback share the same localhost origin.
 
+See the [contribution guide](CONTRIBUTING.md) for local checks and pull requests.
+
 - `app/components/` contains the chat UI, registration dialog, and debug panel.
 - `app/routes/` handles page loading, API calls, and the Entra callback.
 - `app/.server/` handles Entra authentication, Foundry requests, sessions, diagnostics, and local registration storage.
