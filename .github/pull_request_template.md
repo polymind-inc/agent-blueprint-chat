@@ -1,11 +1,23 @@
 ## Summary
 
-<!-- Describe what changed and why. Link any related issue. -->
+- **Why** <!-- Describe the problem or goal. -->
+- **What changed** <!-- Summarize the behavior or workflow change. -->
+- **Related issues** <!-- Link related issues. Use Closes #123 when merging this PR resolves the issue. Remove this line if there are none. -->
+
+## Impact
+
+<!-- Note any changes to setup, environment variables, agent protocols, authentication, or saved registrations. If none apply, write "None." -->
 
 ## Verification
 
-<!-- List the checks you ran and their results. Include any manual steps needed to review the change. -->
+- [ ] `npm test`
+- [ ] `npm run build`
 
-## UI changes
+<!-- Explain any skipped checks. Remove the manual verification fields if they do not apply. -->
 
-<!-- Include screenshots when the change affects the UI. Remove this section if it does not apply. -->
+- **Manual verification steps** <!-- Include the agent protocol when relevant. -->
+- **Observed result** <!-- Describe what happened. -->
+
+## Screenshots
+
+<!-- Add screenshots of the affected UI. Remove this section if the PR has no visible changes. -->
