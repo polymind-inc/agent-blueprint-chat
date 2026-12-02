@@ -4,7 +4,27 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    groups:
+      react-stack:
+        patterns:
+          - react
+          - react-dom
+          - react-router
+          - "@react-router/*"
+          - vite
+        update-types: [minor, patch]
+      markdown:
+        patterns:
+          - react-markdown
+          - remark-gfm
+        update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
       interval: weekly
+    groups:
+      ci-actions:
+        patterns:
+          - actions/checkout
+          - actions/setup-node
+        update-types: [minor, patch]
