@@ -67,6 +67,19 @@ resource containerApp 'Microsoft.App/containerApps@2026-07-01' = {
             memory: '1Gi'
           }
           env: [
+            // Express can omit this metadata. The server uses it to listen on the target port and verify the public hostname.
+            {
+              name: 'CONTAINER_APP_NAME'
+              value: containerAppName
+            }
+            {
+              name: 'CONTAINER_APP_ENV_DNS_SUFFIX'
+              value: expressEnvironment.properties.defaultDomain
+            }
+            {
+              name: 'CONTAINER_APP_PORT'
+              value: string(targetPort)
+            }
             {
               name: 'ENTRA_TENANT_ID'
               value: entraTenantId
