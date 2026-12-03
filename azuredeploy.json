@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.49.2.45890",
-      "templateHash": "6696321151477946002"
+      "templateHash": "5755684095708649585"
     }
   },
   "parameters": {
@@ -109,10 +109,6 @@
                 {
                   "name": "CONTAINER_APP_ENV_DNS_SUFFIX",
                   "value": "[reference(resourceId('Microsoft.App/managedEnvironments', format('{0}-env', parameters('containerAppName'))), '2026-07-01').defaultDomain]"
-                },
-                {
-                  "name": "CONTAINER_APP_PORT",
-                  "value": "[string(variables('targetPort'))]"
                 },
                 {
                   "name": "ENTRA_TENANT_ID",
