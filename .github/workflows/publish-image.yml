@@ -43,9 +43,8 @@ jobs:
           state=$(curl --fail --silent --show-error --retry 10 --retry-all-errors --retry-delay 1 \
             --max-time 3 --header 'Host: smoke.example.test' http://127.0.0.1:4317/api/state)
           jq -e '.registrationLocked == true' <<< "$state"
-          node_uid=$(docker exec --user node "$container" id -u)
-          docker exec --user node "$container" grep -Eq "^Uid:[[:space:]]+$node_uid[[:space:]]+$node_uid[[:space:]]" /proc/1/status
-          docker exec --user node "$container" sh -ec '
+          docker exec "$container" grep -Eq '^Uid:[[:space:]]+0[[:space:]]+0[[:space:]]' /proc/1/status
+          docker exec "$container" sh -ec '
             file=$(mktemp /data/.registry-check.XXXXXX)
             printf "registry smoke test\n" > "$file"
             mv "$file" "$file.saved"

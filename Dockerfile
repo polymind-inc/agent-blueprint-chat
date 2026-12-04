@@ -11,11 +11,9 @@ RUN npm run build
 
 FROM base AS runtime
 ENV NODE_ENV=production
-RUN npm ci --omit=dev && install -d -o node -g node /data
+RUN npm ci --omit=dev && mkdir -p /data
 COPY --from=build /app/build/ ./build/
 COPY app/.server/config.js ./app/.server/config.js
 COPY scripts/start.js ./scripts/start.js
-COPY --chmod=755 scripts/docker-entrypoint.sh /usr/local/bin/agent-chat-entrypoint
 EXPOSE 4317
-ENTRYPOINT ["agent-chat-entrypoint"]
 CMD ["node", "scripts/start.js"]

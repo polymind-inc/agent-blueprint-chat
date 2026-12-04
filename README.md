@@ -17,9 +17,7 @@ The [ARM template](azuredeploy.json), generated from [`azuredeploy.bicep`](azure
 
 Signed-in users in the configured tenant share and can edit the app's agent registrations. The Express deployment mounts an `EmptyDir` volume at `/data`, where the container writes `agents.registered.json`. Registrations survive a container restart within the same replica. A replacement replica, including one created by a new deployment, starts with an empty volume. Chat history and diagnostics are scoped to each browser session and clear when the process restarts.
 
-On a host that supports persistent volumes, mount a directory writable by the container's `node` user at `/data`, or point `AGENT_REGISTRY_DIR` to the mount location. Azure Files mounts require standard Container Apps. [Container Apps storage mounts](https://learn.microsoft.com/en-us/azure/container-apps/storage-mounts).
-
-The project image prepares `/data` at startup if the directory needs a permission change, then runs the server as `node`. When setting `AGENT_REGISTRY_DIR` to another path or running the container with an explicit non-root user, make that directory writable before starting the container.
+The project image runs the server as root so it can write to the mounted directory. On a host that supports persistent volumes, mount a writable directory at `/data`, or point `AGENT_REGISTRY_DIR` to the mount location. Azure Files mounts require standard Container Apps. [Container Apps storage mounts](https://learn.microsoft.com/en-us/azure/container-apps/storage-mounts).
 
 ### Publish an image
 
