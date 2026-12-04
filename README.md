@@ -19,6 +19,8 @@ Signed-in users in the configured tenant share and can edit the app's agent regi
 
 On a host that supports persistent volumes, mount a directory writable by the container's `node` user at `/data`, or point `AGENT_REGISTRY_DIR` to the mount location. Azure Files mounts require standard Container Apps. [Container Apps storage mounts](https://learn.microsoft.com/en-us/azure/container-apps/storage-mounts).
 
+The project image prepares `/data` at startup if the directory needs a permission change, then runs the server as `node`. When setting `AGENT_REGISTRY_DIR` to another path or running the container with an explicit non-root user, make that directory writable before starting the container.
+
 ### Publish an image
 
 Maintainers can run [**Publish container image**](.github/workflows/publish-image.yml) on `master` to build the [`Dockerfile`](Dockerfile) and publish `latest` and `sha-<commit>` tags to GitHub Container Registry. For the default image to work with the button, set the package visibility to **Public** after its first publish. To update an existing deployment, set its image to the new `sha-<commit>` tag. [GitHub package visibility](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).
