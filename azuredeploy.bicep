@@ -29,6 +29,7 @@ param entraClientSecret string
 
 var targetPort = 4317
 var entraSecretName = 'entra-client-secret'
+var registryVolumeName = 'agent-registry'
 
 resource expressEnvironment 'Microsoft.App/managedEnvironments@2026-07-01' = {
   name: '${containerAppName}-env'
@@ -58,6 +59,12 @@ resource containerApp 'Microsoft.App/containerApps@2026-07-01' = {
       ]
     }
     template: {
+      volumes: [
+        {
+          name: registryVolumeName
+          storageType: 'EmptyDir'
+        }
+      ]
       containers: [
         {
           name: 'web'
@@ -66,6 +73,12 @@ resource containerApp 'Microsoft.App/containerApps@2026-07-01' = {
             cpu: json('0.5')
             memory: '1Gi'
           }
+          volumeMounts: [
+            {
+              volumeName: registryVolumeName
+              mountPath: '/data'
+            }
+          ]
           env: [
             // Express can omit this metadata. The server uses it to enable hosted mode and verify the public hostname.
             {

@@ -11,10 +11,9 @@ RUN npm run build
 
 FROM base AS runtime
 ENV NODE_ENV=production
-RUN npm ci --omit=dev && install -d -o node -g node /data
+RUN npm ci --omit=dev && mkdir -p /data
 COPY --from=build /app/build/ ./build/
 COPY app/.server/config.js ./app/.server/config.js
 COPY scripts/start.js ./scripts/start.js
-USER node
 EXPOSE 4317
 CMD ["node", "scripts/start.js"]
