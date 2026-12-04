@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.49.2.45890",
-      "templateHash": "5755684095708649585"
+      "templateHash": "14577249597995024943"
     }
   },
   "parameters": {
@@ -59,7 +59,8 @@
   },
   "variables": {
     "targetPort": 4317,
-    "entraSecretName": "entra-client-secret"
+    "entraSecretName": "entra-client-secret",
+    "registryVolumeName": "agent-registry"
   },
   "resources": [
     {
@@ -93,6 +94,12 @@
           ]
         },
         "template": {
+          "volumes": [
+            {
+              "name": "[variables('registryVolumeName')]",
+              "storageType": "EmptyDir"
+            }
+          ],
           "containers": [
             {
               "name": "web",
@@ -101,6 +108,12 @@
                 "cpu": "[json('0.5')]",
                 "memory": "1Gi"
               },
+              "volumeMounts": [
+                {
+                  "volumeName": "[variables('registryVolumeName')]",
+                  "mountPath": "/data"
+                }
+              ],
               "env": [
                 {
                   "name": "CONTAINER_APP_NAME",
