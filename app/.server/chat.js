@@ -25,24 +25,49 @@ function agentState({ id, name, protocol, endpointUrl, scope }, thread, signedIn
 
 const mutations = new Set(['agents', 'agents/update', 'agents/delete', 'login', 'logout', 'reset', 'chat', 'debug']);
 
+async function waitFor(promise, signal) {
+  if (!signal) return promise;
+  signal.throwIfAborted();
+  const abort = Promise.withResolvers();
+  const onAbort = () => abort.reject(signal.reason);
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    return await Promise.race([promise, abort.promise]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 function streamChat(request, headers, run) {
   const encoder = new TextEncoder();
   const disconnect = new AbortController();
   const signal = AbortSignal.any([request.signal, disconnect.signal]);
-  const body = new ReadableStream({
-    async start(controller) {
-      const send = event => {
-        if (!signal.aborted) controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
-      };
-      try {
-        const response = await run((delta, output, content) => send({ type: 'text', delta, output, content }), signal);
-        if (!signal.aborted) send({ type: 'result', status: response.status, result: await response.json() });
-      } finally {
-        if (!disconnect.signal.aborted) controller.close();
+  let demand = Promise.withResolvers();
+  async function produce(controller) {
+    const send = async (event, writeSignal = signal) => {
+      await waitFor(demand.promise, writeSignal);
+      writeSignal.throwIfAborted();
+      demand = Promise.withResolvers();
+      controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+    };
+    try {
+      const response = await run((delta, output, content, upstreamSignal) =>
+        send({ type: 'text', delta, output, content }, upstreamSignal), signal);
+      if (!signal.aborted) await send({ type: 'result', status: response.status, result: await response.json() });
+    } catch (error) {
+      if (!signal.aborted) {
+        controller.error(error);
+        return;
       }
-    },
+    }
+    if (!disconnect.signal.aborted) controller.close();
+  }
+  const body = new ReadableStream({
+    // Start production without delaying pull(), which supplies demand for each event.
+    start(controller) { void produce(controller); },
+    pull() { demand.resolve(); },
     cancel() { disconnect.abort(); },
-  });
+  }, { highWaterMark: 0 });
   const streamHeaders = new Headers(headers);
   streamHeaders.set('Content-Type', `${eventStreamType}; charset=utf-8`);
   streamHeaders.set('Cache-Control', 'no-store, no-transform');
@@ -126,29 +151,34 @@ export function createChatService({
     thread.tokenExpiresAt = Date.now() + Number(token.expires_in) * 1000;
   }
 
-  function acquireAgentToken(session, agent, thread, debug) {
-    if (thread.tokenExpiresAt > Date.now() + 30_000) {
+  function acquireAgentToken(session, agent, thread, debug, signal) {
+    const hasFreshToken = () => thread.tokenExpiresAt > Date.now() + 30_000;
+    const reuseToken = () => {
       debug?.step('token-cache', 'reused');
       return thread.accessToken;
-    }
+    };
+    signal?.throwIfAborted();
+    if (hasFreshToken()) return reuseToken();
     // Serialize refresh-token rotation across different Agents in the same browser session.
     const transaction = (session.refreshQueue ?? Promise.resolve()).then(async () => {
+      signal?.throwIfAborted();
+      if (hasFreshToken()) return reuseToken();
       const startedAt = performance.now();
       let token;
       try {
         token = await entra.refresh(session.identity, session.refreshToken, agent.scope);
       } catch (error) {
-        debug?.step('token-refresh', 'failed', { startedAt });
+        if (!signal?.aborted) debug?.step('token-refresh', 'failed', { startedAt });
         throw error;
       }
-      debug?.step('token-refresh', token ? 'succeeded' : 'interaction-required', { startedAt });
+      if (!signal?.aborted) debug?.step('token-refresh', token ? 'succeeded' : 'interaction-required', { startedAt });
       if (!token) return null;
       if (typeof token.refresh_token === 'string' && token.refresh_token) session.refreshToken = token.refresh_token;
       setAccessToken(thread, token);
       return thread.accessToken;
     });
     session.refreshQueue = transaction.catch(() => {});
-    return transaction;
+    return waitFor(transaction, signal);
   }
 
   function ensureAgentIdle(agentId) {
@@ -333,7 +363,7 @@ export function createChatService({
     const diagnostics = debug ? thread.debugRuns : undefined;
     async function run(onText, signal) {
       try {
-        const accessToken = await acquireAgentToken(session, agent, thread, debug);
+        const accessToken = await acquireAgentToken(session, agent, thread, debug, signal);
         signal?.throwIfAborted();
         if (sessions.get(cookie) !== session) throw new RequestError(401, 'Sign in again to continue.');
         if (!accessToken) {
@@ -367,9 +397,11 @@ export function createChatService({
         thread.busy = false;
       }
     }
-    return agent.protocol === 'responses' && req.headers.get('accept') === eventStreamType
-      ? streamChat(req, headers, run)
-      : run();
+    if (agent.protocol === 'responses' && req.headers.get('accept') === eventStreamType) {
+      thread.draft = input;
+      return streamChat(req, headers, run);
+    }
+    return run();
   }
 
   return async (request, operation) => {
