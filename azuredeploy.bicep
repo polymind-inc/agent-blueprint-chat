@@ -8,6 +8,9 @@ param containerAppName string = 'agent-chat-${uniqueString(resourceGroup().id)}'
 @description('Azure region that supports Container Apps Express.')
 param location string = resourceGroup().location
 
+@description('Resource ID of an existing subnet in the same region for Express environment VNet egress. Leave empty to use Azure-managed networking.')
+param infrastructureSubnetId string = ''
+
 @description('Public Linux amd64 container image. Use a versioned tag or digest to pin a specific build.')
 @minLength(1)
 param containerImage string = 'ghcr.io/polymind-inc/agent-blueprint-chat:latest'
@@ -36,6 +39,11 @@ resource expressEnvironment 'Microsoft.App/managedEnvironments@2026-07-01' = {
   location: location
   properties: {
     environmentMode: 'Express'
+    ...(empty(infrastructureSubnetId) ? {} : {
+      vnetConfiguration: {
+        infrastructureSubnetId: infrastructureSubnetId
+      }
+    })
   }
 }
 

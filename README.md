@@ -13,6 +13,17 @@ The [ARM template](azuredeploy.json), generated from [`azuredeploy.bicep`](azure
 3. In the completed deployment's **Outputs**, copy `entraRedirectUri`. In the Entra app registration, open **Authentication** and add that URI to the **Web** platform.
 4. Open `webAppUrl` from the deployment outputs, sign in, and [connect a Foundry agent](#connect-a-foundry-agent).
 
+### Connect the Express environment to a virtual network
+
+For VNet egress, prepare a dedicated subnet delegated to `Microsoft.App/environments` in the same region as the Express environment. In the **Deploy to Azure** form, set **Infrastructure Subnet Id** (`infrastructureSubnetId`) to the subnet's full resource ID. Leave it blank to use Azure-managed networking. [Express networking](https://learn.microsoft.com/en-us/azure/container-apps/express-overview#supported-features)
+
+```sh
+az network vnet subnet show --resource-group <vnet-resource-group> \
+  --vnet-name <vnet-name> --name <subnet-name> --query id -o tsv
+```
+
+Set the subnet when creating the Express environment. For an existing deployment using Azure-managed networking, use a different **Container App Name** to create a new app and environment, then register the new `entraRedirectUri`. With VNet egress enabled, the web app still accepts public HTTPS traffic.
+
 ### Agent registrations
 
 Signed-in users in the configured tenant share and can edit the app's agent registrations. The Express deployment mounts an `EmptyDir` volume at `/data`, where the container writes `agents.registered.json`. Registrations survive a container restart within the same replica. A replacement replica, including one created by a new deployment, starts with an empty volume. Chat history and diagnostics are scoped to each browser session and clear when the process restarts.

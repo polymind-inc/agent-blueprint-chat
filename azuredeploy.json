@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.49.2.45890",
-      "templateHash": "14577249597995024943"
+      "templateHash": "14522585860441232157"
     }
   },
   "parameters": {
@@ -23,6 +23,13 @@
       "defaultValue": "[resourceGroup().location]",
       "metadata": {
         "description": "Azure region that supports Container Apps Express."
+      }
+    },
+    "infrastructureSubnetId": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Resource ID of an existing subnet in the same region for Express environment VNet egress. Leave empty to use Azure-managed networking."
       }
     },
     "containerImage": {
@@ -68,9 +75,7 @@
       "apiVersion": "2026-07-01",
       "name": "[format('{0}-env', parameters('containerAppName'))]",
       "location": "[parameters('location')]",
-      "properties": {
-        "environmentMode": "Express"
-      }
+      "properties": "[shallowMerge(createArray(createObject('environmentMode', 'Express'), if(empty(parameters('infrastructureSubnetId')), createObject(), createObject('vnetConfiguration', createObject('infrastructureSubnetId', parameters('infrastructureSubnetId'))))))]"
     },
     {
       "type": "Microsoft.App/containerApps",
