@@ -381,9 +381,11 @@ export function createChatService({
         thread.taskId = result.taskId;
         thread.singleTurn = result.singleTurn;
         delete thread.draft;
-        thread.messages.push({ role: 'user', text: input }, { role: 'assistant', text: result.text, tools: result.tools });
+        thread.messages.push({ role: 'user', text: input }, {
+          role: 'assistant', text: result.text, tools: result.tools, consentLinks: result.consentLinks,
+        });
         thread.messages = thread.messages.slice(-100);
-        debug?.finish('succeeded');
+        debug?.finish(result.consentLinks ? 'awaiting-consent' : 'succeeded');
         return json({ messages: thread.messages, singleTurn: thread.singleTurn, debugRuns: diagnostics });
       } catch (error) {
         if (error?.status === 401) {

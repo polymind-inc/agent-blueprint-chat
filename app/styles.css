@@ -188,6 +188,11 @@ main {
 .reply-table :is(th, td).align-right { text-align: right; }
 .reply-markdown > :first-child { margin-top: 0; }
 .reply-markdown > :last-child { margin-bottom: 0; }
+.reply-consent { font-size: 14px; line-height: 1.65; }
+.reply-markdown + .reply-consent { margin-top: 10px; }
+.reply-consent p, .reply-consent ul { margin: 0; }
+.reply-consent ul { list-style: none; padding: 0; margin-top: 4px; }
+.reply-consent a { color: #383e8a; font-weight: 650; text-underline-offset: .16em; }
 .reply-tools { margin-top: 9px; padding-top: 7px; border-top: 1px solid var(--border); color: #414666; font-size: 12px; overflow-wrap: anywhere; }
 .reply-tools summary { width: fit-content; cursor: pointer; font-weight: 650; }
 .reply-tools .tool-calls { gap: 8px; padding-inline-start: 0; list-style: none; }

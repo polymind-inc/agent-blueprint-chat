@@ -160,10 +160,10 @@ async function postToAgent(agent, accessToken, body, fetcher, debug, stage = 'fo
   }
 
   try {
-    const result = onText && isEventStream(response)
+    const { result, consentItems } = onText && isEventStream(response)
       ? await readResponsesStream(response.body, onText, requestId, accessToken, upstreamSignal)
-      : await response.json();
-    return { result, requestId };
+      : { result: await response.json() };
+    return { result, requestId, consentItems };
   } catch (error) {
     debug?.step('response', error?.name === 'TimeoutError' ? 'timeout' : 'failed', {
       code: error instanceof RequestError ? error.code : error?.name === 'SyntaxError' ? 'InvalidJson' : undefined,
@@ -173,16 +173,20 @@ async function postToAgent(agent, accessToken, body, fetcher, debug, stage = 'fo
 }
 
 async function readResponsesStream(body, onText, requestId, accessToken, signal) {
+  const consentItems = new Map();
   for await (const data of readEventData(body)) {
     if (data === '[DONE]') break;
     const event = JSON.parse(data);
     if (event?.type === 'response.completed' || event?.type === 'response.failed' || event?.type === 'response.incomplete') {
-      return event.response;
+      return { result: event.response, consentItems: [...consentItems.values()] };
     }
     if (event?.type === 'error') {
       const detail = upstreamErrorDetail(event, undefined, accessToken);
       const message = ['Responses API returned a stream error.', detail].filter(Boolean).join(' ');
       throw Object.assign(new RequestError(502, message, requestId), { code: event.error?.code ?? event.code });
+    }
+    if (event?.type === 'response.output_item.done' && event.item?.type === 'oauth_consent_request') {
+      consentItems.set(event.item.id ?? event.output_index, event.item);
     }
     if ((event?.type === 'response.output_text.delta' || event?.type === 'response.refusal.delta') &&
         typeof event.delta === 'string' && event.delta) {
@@ -193,6 +197,18 @@ async function readResponsesStream(body, onText, requestId, accessToken, signal)
   throw new RequestError(502, 'The agent did not complete its response.', requestId);
 }
 
+function responseConsentLinks(items, privateValues) {
+  const links = new Set();
+  for (const item of items) {
+    const link = item?.consent_link;
+    if (item?.type !== 'oauth_consent_request' || typeof link !== 'string' || !/^https:\/\/[^/?#]/i.test(link) ||
+        /[\s\u0000-\u001f\u007f\\]/.test(link) || privateValues.some(secret => secret && link.includes(secret))) continue;
+    const url = URL.parse(link);
+    if (url?.hostname && !url.username && !url.password) links.add(link);
+  }
+  return [...links];
+}
+
 export async function invokeAgent(agent, accessToken, input, thread, fetcher = fetch,
   { debug, privateValues = [accessToken], onText, signal } = {}) {
   if (agent.protocol === 'a2a') return invokeA2A(agent, accessToken, input, thread, fetcher, debug);
@@ -200,14 +216,18 @@ export async function invokeAgent(agent, accessToken, input, thread, fetcher = f
   const body = { input, stream: Boolean(onText), store: true };
   if (thread.responseId) body.previous_response_id = thread.responseId;
   if (thread.agentSessionId) body.agent_session_id = thread.agentSessionId;
-  const { result, requestId } = await postToAgent(agent, accessToken, body, fetcher, debug, undefined, { onText, signal });
+  const { result, requestId, consentItems = [] } = await postToAgent(agent, accessToken, body, fetcher, debug, undefined, { onText, signal });
   const output = Array.isArray(result?.output) ? result.output : [];
   const tools = collectResponseTools(output, privateValues);
-  const completed = result?.status === 'completed' && typeof result.id === 'string' && Boolean(result.id);
-  debug?.step('response', completed ? 'succeeded' : 'failed', {
+  const hasResponseId = typeof result?.id === 'string' && Boolean(result.id);
+  const completed = hasResponseId && result.status === 'completed';
+  const consentLinks = hasResponseId && (completed || result.status === 'incomplete')
+    ? responseConsentLinks([...output, ...consentItems], privateValues) : [];
+  const outcome = consentLinks.length ? 'awaiting-consent' : completed ? 'succeeded' : 'failed';
+  debug?.step('response', outcome, {
     responseId: result?.id, responseStatus: result?.status, usage: result?.usage, code: result?.error?.code, tools,
   });
-  if (!completed) {
+  if (outcome === 'failed') {
     throw new RequestError(502, 'The agent did not complete its response.', requestId);
   }
   const text = output
@@ -216,9 +236,11 @@ export async function invokeAgent(agent, accessToken, input, thread, fetcher = f
     .map(item => item.type === 'output_text' ? item.text : item.type === 'refusal' ? item.refusal : '')
     .filter(Boolean)
     .join('\n');
+  const fallback = tools.length ? 'The agent returned tool activity without a text reply.' : 'The agent did not return any text.';
   return {
-    text: text || (tools.length ? 'The agent returned tool activity without a text reply.' : 'The agent did not return any text.'),
+    text: text || (consentLinks.length ? '' : fallback),
     tools: tools.length ? tools : undefined,
+    consentLinks: consentLinks.length ? consentLinks : undefined,
     responseId: result.id,
     agentSessionId: result.agent_session_id ?? thread.agentSessionId,
   };
