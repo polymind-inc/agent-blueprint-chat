@@ -2,17 +2,31 @@ import { useLayoutEffect, useRef } from 'react';
 import { AgentReply } from './AgentReply.jsx';
 import { ToolCallList } from './ToolCallList.jsx';
 
-export function Conversation({ agent, messages, pending, signInAvailable, busy, onAdd, onSignIn }) {
+export function Conversation({ agent, messages, pending, partialReply, signInAvailable, busy, onAdd, onSignIn }) {
   const container = useRef(null);
+  const followingBottom = useRef(true);
   const showAdd = !agent && onAdd;
+  const visibleMessages = pending ? [...messages, { role: 'user', text: pending }] : messages;
+  if (pending && partialReply) visibleMessages.push({ role: 'assistant', text: partialReply, streaming: true });
   useLayoutEffect(() => {
-    container.current.scrollTop = container.current.scrollHeight;
-  }, [agent?.id, messages, pending]);
+    followingBottom.current = true;
+  }, [agent?.id]);
+  useLayoutEffect(() => {
+    if (pending) followingBottom.current = true;
+  }, [pending]);
+  useLayoutEffect(() => {
+    if (followingBottom.current) container.current.scrollTop = container.current.scrollHeight;
+  }, [agent?.id, messages, pending, partialReply]);
+
+  function handleScroll(event) {
+    const { scrollHeight, clientHeight, scrollTop } = event.currentTarget;
+    followingBottom.current = scrollHeight - clientHeight - scrollTop <= 24;
+  }
 
   return (
-    <div ref={container} className="conversation">
+    <div ref={container} className="conversation" onScroll={handleScroll}>
       <div className="content">
-        {messages.length === 0 && (
+        {visibleMessages.length === 0 && (
           <section className="empty">
             <span className="empty-mark" aria-hidden="true">A</span>
             <h2>{showAdd ? 'Add your first agent'
@@ -27,8 +41,9 @@ export function Conversation({ agent, messages, pending, signInAvailable, busy, 
           </section>
         )}
         <div className="messages" role="log" aria-label="Conversation">
-          {messages.map(({ role, text, tools }, index) => (
-            <article key={`${index}-${role}`} className={`message ${role}`} aria-label={role === 'user' ? 'You' : 'Agent reply'}>
+          {visibleMessages.map(({ role, text, tools, streaming }, index) => (
+            <article key={`${index}-${role}`} className={`message ${role}`} aria-busy={streaming}
+              aria-label={role === 'user' ? 'You' : 'Agent reply'}>
               {role !== 'user' && <span className="reply-mark" aria-hidden="true">A</span>}
               <div className="message-content">
                 {role === 'user' ? <p>{text}</p> : <AgentReply text={text} />}

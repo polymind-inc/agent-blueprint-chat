@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
+import { eventStreamType, isEventStream, readEventData } from '../event-stream.js';
 import { appName } from '../name.js';
 import { RequestError } from './http.js';
 import { collectResponseTools } from './response-tools.js';
@@ -115,15 +116,18 @@ function upstreamErrorDetail(result, plainText, accessToken) {
   return [code && `(${code.replaceAll(accessToken, '[redacted]')})`, safeDetail].filter(Boolean).join(' ');
 }
 
-async function postToAgent(agent, accessToken, body, fetcher, debug, stage = 'foundry-request') {
+async function postToAgent(agent, accessToken, body, fetcher, debug, stage = 'foundry-request', { onText, signal } = {}) {
   const headers = { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' };
   if (agent.protocol === 'a2a') headers['A2A-Version'] = '1.0';
+  if (onText) headers.accept = eventStreamType;
+  const timeout = AbortSignal.timeout(120_000);
+  const upstreamSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   const { response, requestId } = await fetchFoundry(fetcher, agent.endpointUrl, {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
     redirect: 'error',
-    signal: AbortSignal.timeout(120_000),
+    signal: upstreamSignal,
   }, stage, debug);
   if (!response.ok) {
     if (response.status === 400) {
@@ -156,22 +160,47 @@ async function postToAgent(agent, accessToken, body, fetcher, debug, stage = 'fo
   }
 
   try {
-    return { result: await response.json(), requestId };
+    const result = onText && isEventStream(response)
+      ? await readResponsesStream(response.body, onText, requestId, accessToken, upstreamSignal)
+      : await response.json();
+    return { result, requestId };
   } catch (error) {
     debug?.step('response', error?.name === 'TimeoutError' ? 'timeout' : 'failed', {
-      code: error?.name === 'SyntaxError' ? 'InvalidJson' : undefined,
+      code: error instanceof RequestError ? error.code : error?.name === 'SyntaxError' ? 'InvalidJson' : undefined,
     });
     throw error;
   }
 }
 
-export async function invokeAgent(agent, accessToken, input, thread, fetcher = fetch, { debug, privateValues = [accessToken] } = {}) {
+async function readResponsesStream(body, onText, requestId, accessToken, signal) {
+  for await (const data of readEventData(body)) {
+    if (data === '[DONE]') break;
+    const event = JSON.parse(data);
+    if (event?.type === 'response.completed' || event?.type === 'response.failed' || event?.type === 'response.incomplete') {
+      return event.response;
+    }
+    if (event?.type === 'error') {
+      const detail = upstreamErrorDetail(event, undefined, accessToken);
+      const message = ['Responses API returned a stream error.', detail].filter(Boolean).join(' ');
+      throw Object.assign(new RequestError(502, message, requestId), { code: event.error?.code ?? event.code });
+    }
+    if ((event?.type === 'response.output_text.delta' || event?.type === 'response.refusal.delta') &&
+        typeof event.delta === 'string' && event.delta) {
+      await onText(event.delta, Number.isInteger(event.output_index) ? event.output_index : 0,
+        Number.isInteger(event.content_index) ? event.content_index : 0, signal);
+    }
+  }
+  throw new RequestError(502, 'The agent did not complete its response.', requestId);
+}
+
+export async function invokeAgent(agent, accessToken, input, thread, fetcher = fetch,
+  { debug, privateValues = [accessToken], onText, signal } = {}) {
   if (agent.protocol === 'a2a') return invokeA2A(agent, accessToken, input, thread, fetcher, debug);
 
-  const body = { input, stream: false, store: true };
+  const body = { input, stream: Boolean(onText), store: true };
   if (thread.responseId) body.previous_response_id = thread.responseId;
   if (thread.agentSessionId) body.agent_session_id = thread.agentSessionId;
-  const { result, requestId } = await postToAgent(agent, accessToken, body, fetcher, debug);
+  const { result, requestId } = await postToAgent(agent, accessToken, body, fetcher, debug, undefined, { onText, signal });
   const output = Array.isArray(result?.output) ? result.output : [];
   const tools = collectResponseTools(output, privateValues);
   const completed = result?.status === 'completed' && typeof result.id === 'string' && Boolean(result.id);

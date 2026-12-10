@@ -98,8 +98,8 @@ If Entra requires additional consent, the app restores your draft after the redi
 
 ### Supported behavior
 
-- Responses API conversations carry `previous_response_id` and reuse a Hosted Agent's `agent_session_id` when available. For user-scoped Hosted Agent sessions, see [Microsoft Foundry session isolation](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/isolate-sessions-per-user).
-- A2A uses JSON-RPC `SendMessage` with the `A2A-Version: 1.0` header. It carries `contextId` and sends `taskId` when the agent requests follow-up input. If a Hosted Agent explicitly rejects continuation, the app retries without those IDs and switches that conversation to single-turn calls.
+- Responses API replies appear as they are generated. Completed turns are saved to the conversation with their tool activity. Follow-ups carry `previous_response_id` and reuse a Hosted Agent's `agent_session_id` when available. For user-scoped Hosted Agent sessions, see [Microsoft Foundry session isolation](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/isolate-sessions-per-user).
+- A2A displays the full reply when JSON-RPC `SendMessage` returns. Requests include the `A2A-Version: 1.0` header, carry `contextId`, and include `taskId` when the agent requests follow-up input. If a Hosted Agent explicitly rejects continuation, the app retries without those IDs and switches that conversation to single-turn calls.
 - The app supports text chat and non-streaming responses. Azure RBAC-only endpoints and agents using the Microsoft Copilot harness are outside the app's scope. Tool requests and approvals can appear in the UI as metadata for inspection.
 - Agents are added explicitly through the sidebar. Registrations are saved in the ignored `agents.registered.json` file. **New chat** clears the app's conversation history and continuation IDs for the selected registration. Foundry handles retention for any data sent to its service.
 
