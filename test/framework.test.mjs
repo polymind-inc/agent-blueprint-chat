@@ -87,3 +87,19 @@ test('server-rendered Markdown tables keep column alignment without inline style
   }
   assert.match(html, /<td>4<\/td>/);
 });
+
+test('server-rendered chat displays OAuth consent links with separate-tab navigation', async t => {
+  const vite = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
+  t.after(() => vite.close());
+  const [{ Conversation }, { createElement }, { renderToString }] = await Promise.all([
+    vite.ssrLoadModule('/app/components/Conversation.jsx'), import('react'), import('react-dom/server'),
+  ]);
+  const html = renderToString(createElement(Conversation, {
+    messages: [{
+      role: 'assistant', text: '', consentLinks: ['https://consent.example.com/login?ticket=test&source=tool'],
+    }],
+  }));
+  assert.match(html, /href="https:\/\/consent\.example\.com\/login\?ticket=test&amp;source=tool" target="_blank" rel="noopener noreferrer"/);
+  assert.match(html, /Authorize access/);
+  assert.match(html, /resend your message/);
+});

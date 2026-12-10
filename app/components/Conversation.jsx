@@ -29,12 +29,26 @@ export function Conversation({ agent, messages, pending, partialReply, signInAva
           </section>
         )}
         <div className="messages" role="log" aria-label="Conversation">
-          {visibleMessages.map(({ role, text, tools, streaming }, index) => (
+          {visibleMessages.map(({ role, text, tools, consentLinks, streaming }, index) => (
             <article key={`${index}-${role}`} className={`message ${role}`} aria-busy={streaming}
               aria-label={role === 'user' ? 'You' : 'Agent reply'}>
               {role !== 'user' && <span className="reply-mark" aria-hidden="true">A</span>}
               <div className="message-content">
-                {role === 'user' ? <p>{text}</p> : <AgentReply text={text} />}
+                {role === 'user' ? <p>{text}</p> : text && <AgentReply text={text} />}
+                {role === 'assistant' && consentLinks?.length > 0 && (
+                  <div className="reply-consent">
+                    <p>Authorize access, then resend your message to continue.</p>
+                    <ul>
+                      {consentLinks.map((link, linkIndex) => (
+                        <li key={link}>
+                          <a href={link} target="_blank" rel="noopener noreferrer">
+                            Authorize access{consentLinks.length > 1 && ` (${linkIndex + 1})`} (opens in a new tab)
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
                 {role === 'assistant' && tools?.length > 0 && (
                   <details className="reply-tools">
                     <summary>Tool activity ({tools.length})</summary>
