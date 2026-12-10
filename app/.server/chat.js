@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { sameAgentConnection } from '../agent-settings.js';
+import { eventStreamType } from '../event-stream.js';
 import { appName } from '../name.js';
 import { startDebugRun } from './debug.js';
 import { createEntraClient, normalizeClientId, normalizeTenantId } from './entra.js';
@@ -23,6 +24,30 @@ function agentState({ id, name, protocol, endpointUrl, scope }, thread, signedIn
 }
 
 const mutations = new Set(['agents', 'agents/update', 'agents/delete', 'login', 'logout', 'reset', 'chat', 'debug']);
+
+function streamChat(request, headers, run) {
+  const encoder = new TextEncoder();
+  const disconnect = new AbortController();
+  const signal = AbortSignal.any([request.signal, disconnect.signal]);
+  const body = new ReadableStream({
+    async start(controller) {
+      const send = event => {
+        if (!signal.aborted) controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+      };
+      try {
+        const response = await run((delta, output, content) => send({ type: 'text', delta, output, content }), signal);
+        if (!signal.aborted) send({ type: 'result', status: response.status, result: await response.json() });
+      } finally {
+        if (!disconnect.signal.aborted) controller.close();
+      }
+    },
+    cancel() { disconnect.abort(); },
+  });
+  const streamHeaders = new Headers(headers);
+  streamHeaders.set('Content-Type', `${eventStreamType}; charset=utf-8`);
+  streamHeaders.set('Cache-Control', 'no-store, no-transform');
+  return new Response(body, { headers: streamHeaders });
+}
 
 export function createChatService({
   fetcher = fetch, registryPath, clientId: configuredClientId, tenantId: configuredTenantId,
@@ -306,38 +331,45 @@ export function createChatService({
     const privateValues = [clientSecret, cookie, session.refreshToken];
     const debug = startDebugRun(thread, agent.protocol, privateValues);
     const diagnostics = debug ? thread.debugRuns : undefined;
-    try {
-      const accessToken = await acquireAgentToken(session, agent, thread, debug);
-      if (sessions.get(cookie) !== session) throw new RequestError(401, 'Sign in again to continue.');
-      if (!accessToken) {
-        thread.draft = input;
-        debug?.step('consent', 'interaction-required');
-        debug?.finish('awaiting-consent');
-        return json({ authorizeUrl: beginAuth(session, agent.id, session.identity, agent.scope, debug), debugRuns: diagnostics });
+    async function run(onText, signal) {
+      try {
+        const accessToken = await acquireAgentToken(session, agent, thread, debug);
+        signal?.throwIfAborted();
+        if (sessions.get(cookie) !== session) throw new RequestError(401, 'Sign in again to continue.');
+        if (!accessToken) {
+          thread.draft = input;
+          debug?.step('consent', 'interaction-required');
+          debug?.finish('awaiting-consent');
+          return json({ authorizeUrl: beginAuth(session, agent.id, session.identity, agent.scope, debug), debugRuns: diagnostics });
+        }
+        privateValues.push(accessToken, session.refreshToken);
+        const result = await invokeAgent(agent, accessToken, input, thread, fetcher, { debug, privateValues, onText, signal });
+        signal?.throwIfAborted();
+        thread.responseId = result.responseId;
+        thread.agentSessionId = result.agentSessionId;
+        thread.contextId = result.contextId;
+        thread.taskId = result.taskId;
+        thread.singleTurn = result.singleTurn;
+        delete thread.draft;
+        thread.messages.push({ role: 'user', text: input }, { role: 'assistant', text: result.text, tools: result.tools });
+        thread.messages = thread.messages.slice(-100);
+        debug?.finish('succeeded');
+        return json({ messages: thread.messages, singleTurn: thread.singleTurn, debugRuns: diagnostics });
+      } catch (error) {
+        if (error?.status === 401) {
+          delete thread.accessToken;
+          delete thread.tokenExpiresAt;
+        }
+        const timedOut = error?.name === 'TimeoutError' || error?.cause?.name === 'TimeoutError';
+        debug?.finish(timedOut ? 'timeout' : 'failed');
+        if (!signal?.aborted) return errorResponse(error, headers, diagnostics, privateValues);
+      } finally {
+        thread.busy = false;
       }
-      privateValues.push(accessToken, session.refreshToken);
-      const result = await invokeAgent(agent, accessToken, input, thread, fetcher, { debug, privateValues });
-      thread.responseId = result.responseId;
-      thread.agentSessionId = result.agentSessionId;
-      thread.contextId = result.contextId;
-      thread.taskId = result.taskId;
-      thread.singleTurn = result.singleTurn;
-      delete thread.draft;
-      thread.messages.push({ role: 'user', text: input }, { role: 'assistant', text: result.text, tools: result.tools });
-      thread.messages = thread.messages.slice(-100);
-      debug?.finish('succeeded');
-      return json({ messages: thread.messages, singleTurn: thread.singleTurn, debugRuns: diagnostics });
-    } catch (error) {
-      if (error?.status === 401) {
-        delete thread.accessToken;
-        delete thread.tokenExpiresAt;
-      }
-      const timedOut = error?.name === 'TimeoutError' || error?.cause?.name === 'TimeoutError';
-      debug?.finish(timedOut ? 'timeout' : 'failed');
-      return errorResponse(error, headers, diagnostics, privateValues);
-    } finally {
-      thread.busy = false;
     }
+    return agent.protocol === 'responses' && req.headers.get('accept') === eventStreamType
+      ? streamChat(req, headers, run)
+      : run();
   }
 
   return async (request, operation) => {

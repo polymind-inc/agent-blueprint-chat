@@ -19,6 +19,7 @@ export function App({ initialState, initialSearch }) {
   const [selected, setSelected] = useState(initialAgent?.id ?? null);
   const [draft, setDraft] = useState(initialAgent?.draft ?? '');
   const [pending, setPending] = useState('');
+  const [partialReply, setPartialReply] = useState('');
   const [error, setError] = useState(() => authError(initialParams));
   const [busy, setBusy] = useState(false);
   const [editor, setEditor] = useState(null);
@@ -159,7 +160,8 @@ export function App({ initialState, initialSearch }) {
     setPending(message);
     setError('');
     try {
-      const result = await requestApi('chat', { agentId: agent.id, message });
+      const result = await requestApi('chat', { agentId: agent.id, message },
+        agent.protocol === 'responses' ? setPartialReply : undefined);
       if (result.authorizeUrl) {
         navigate(result.authorizeUrl);
         return;
@@ -183,6 +185,7 @@ export function App({ initialState, initialSearch }) {
       if (!navigating.current) {
         focusComposer.current = true;
         setPending('');
+        setPartialReply('');
         setBusy(false);
       }
     }
@@ -211,8 +214,8 @@ export function App({ initialState, initialSearch }) {
             <button type="button" className="secondary" disabled={!canSend || !messages.length} onClick={resetConversation}>New chat</button>
           </div>}
         </header>
-        <Conversation agent={agent} messages={pending ? [...messages, { role: 'user', text: pending }] : messages}
-          pending={pending} signInAvailable={state.signInAvailable} busy={busy}
+        <Conversation agent={agent} messages={messages} pending={pending} partialReply={partialReply}
+          signInAvailable={state.signInAvailable} busy={busy}
           onAdd={state.registrationLocked ? undefined : add} onSignIn={handleAccount} />
         <footer className="composer-area">
           <div className="content">

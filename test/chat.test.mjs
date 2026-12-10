@@ -7,6 +7,8 @@ import { test } from 'node:test';
 import { createChatService } from '../app/.server/chat.js';
 import { startDebugRun } from '../app/.server/debug.js';
 import { invokeAgent, normalizeAgent } from '../app/.server/foundry.js';
+import { requestApi } from '../app/client.js';
+import { eventStreamType, readEventData } from '../app/event-stream.js';
 
 const origin = 'http://localhost:4317';
 const entra = {
@@ -121,19 +123,96 @@ function start(fetcher, registryPath, clientId, tenantId, clientSecret, logger, 
   const chat = createChatService({ fetcher, registryPath, clientId, tenantId, clientSecret, logger, origin: appOrigin });
   return () => {
     let cookie;
-    return async (path, payload, requestOrigin = appOrigin) => {
+    return async (path, payload, requestOrigin = appOrigin, accept) => {
       const headers = {};
       if (cookie) headers.cookie = cookie;
       if (payload) Object.assign(headers, { origin: requestOrigin, 'content-type': 'application/json' });
+      if (accept) headers.accept = accept;
       const operation = path.startsWith('/auth/callback') ? 'callback' : path.slice('/api/'.length);
       const request = new Request(`${appOrigin}${path}`, { method: payload ? 'POST' : 'GET', headers, body: JSON.stringify(payload) });
       const response = await chat(request, operation);
       cookie = response.headers.get('set-cookie')?.split(';')[0] ?? cookie;
+      if (response.headers.get('content-type')?.startsWith(eventStreamType)) return { response };
       const data = response.headers.get('content-type')?.includes('application/json') ? await response.json() : await response.text();
       return { response, data };
     };
   };
 }
+
+test('Responses chat displays deltas before completion and commits only completed turns', { timeout: 5000 }, async t => {
+  const encoder = new TextEncoder();
+  const frame = event => encoder.encode(`data: ${JSON.stringify(event)}\r\n\r\n`);
+  const published = Promise.withResolvers();
+  const followUp = Promise.withResolvers();
+  let upstream;
+  let cancelled;
+  const mock = mockEntra((_url, options) => {
+    const body = JSON.parse(options.body);
+    assert.equal(options.headers.accept, eventStreamType);
+    assert.equal(body.stream, true);
+    if (body.input !== 'First turn') {
+      assert.equal(body.previous_response_id, 'response-1');
+      assert.equal(body.agent_session_id, 'session-1');
+    }
+    return new Response(new ReadableStream({
+      start(controller) {
+        upstream = controller;
+        if (body.input === 'Cancel this turn') {
+          cancelled = options.signal;
+          cancelled.addEventListener('abort', () => controller.error(cancelled.reason), { once: true });
+        }
+        controller.enqueue(frame({ type: 'response.function_call_arguments.delta', delta: 'private-arguments' }));
+        const delta = frame({ type: 'response.output_text.delta', output_index: 1, content_index: 0, delta: 'こんにちは' });
+        const split = delta.indexOf(0xe3) + 1;
+        controller.enqueue(delta.slice(0, split));
+        controller.enqueue(delta.slice(split, -3));
+        controller.enqueue(delta.slice(-3));
+      },
+    }), { headers: { 'content-type': eventStreamType, 'x-ms-request-id': 'stream-request' } });
+  });
+  const request = start(mock.fetcher, undefined, entra.clientId)();
+  await request('/api/state');
+  const agent = await addAgent(request, responsesRegistration('stream-agent'));
+  await signIn(request, mock, agent.id);
+  await request('/api/debug', { agentId: agent.id, enabled: true });
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    const { response } = await request(path, JSON.parse(options.body), origin, options.headers.Accept);
+    return response;
+  });
+  const send = (message, onText) => requestApi('chat', { agentId: agent.id, message }, onText);
+  const state = async () => (await request('/api/state')).data.agents.find(item => item.id === agent.id);
+  const first = send('First turn', text => published.resolve(text));
+  assert.equal(await published.promise, 'こんにちは');
+  assert.deepEqual((await state()).messages, []);
+  assert.equal((await request('/api/reset', { agentId: agent.id })).response.status, 409);
+  upstream.enqueue(frame({ type: 'response.completed', response: {
+    id: 'response-1', agent_session_id: 'session-1', status: 'completed', output: [
+      { type: 'function_call', name: 'lookup', arguments: 'private-arguments' },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'こんにちは、世界' }] },
+    ],
+  } }));
+  upstream.close();
+  const completed = await first;
+  assert.equal(completed.messages.at(-1).text, 'こんにちは、世界');
+  assert.equal(completed.messages.at(-1).tools[0].name, 'lookup');
+  assert.doesNotMatch(JSON.stringify(completed), /private-arguments/);
+  assert.doesNotMatch(JSON.stringify(completed.debugRuns), /こんにちは|First turn/);
+
+  const interrupted = send('Interrupted turn', text => followUp.resolve(text));
+  const failed = assert.rejects(interrupted, { status: 502, message: /did not complete.*stream-request/ });
+  await followUp.promise;
+  upstream.close();
+  await failed;
+  assert.deepEqual((await state()).messages, completed.messages);
+
+  const { response } = await request('/api/chat', { agentId: agent.id, message: 'Cancel this turn' }, origin, eventStreamType);
+  const events = readEventData(response.body);
+  assert.deepEqual(JSON.parse((await events.next()).value), { type: 'text', delta: 'こんにちは', output: 1, content: 0 });
+  await events.return();
+  assert.equal(cancelled.aborted, true);
+  assert.deepEqual((await state()).messages, completed.messages);
+  assert.equal((await request('/api/reset', { agentId: agent.id })).response.status, 200);
+});
 
 test('HTTPS hosting keeps shared agent registrations behind tenant sign-in', async () => {
   const appOrigin = 'https://chat.example.azurewebsites.net';
