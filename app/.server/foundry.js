@@ -121,12 +121,13 @@ async function postToAgent(agent, accessToken, body, fetcher, debug, stage = 'fo
   if (agent.protocol === 'a2a') headers['A2A-Version'] = '1.0';
   if (onText) headers.accept = eventStreamType;
   const timeout = AbortSignal.timeout(120_000);
+  const upstreamSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   const { response, requestId } = await fetchFoundry(fetcher, agent.endpointUrl, {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
     redirect: 'error',
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    signal: upstreamSignal,
   }, stage, debug);
   if (!response.ok) {
     if (response.status === 400) {
@@ -159,20 +160,19 @@ async function postToAgent(agent, accessToken, body, fetcher, debug, stage = 'fo
   }
 
   try {
-    const streamed = onText && isEventStream(response);
-    const { result, consentItems } = streamed
-      ? await readResponsesStream(response.body, onText, requestId)
+    const { result, consentItems } = onText && isEventStream(response)
+      ? await readResponsesStream(response.body, onText, requestId, accessToken, upstreamSignal)
       : { result: await response.json() };
     return { result, requestId, consentItems };
   } catch (error) {
     debug?.step('response', error?.name === 'TimeoutError' ? 'timeout' : 'failed', {
-      code: error?.name === 'SyntaxError' ? 'InvalidJson' : undefined,
+      code: error instanceof RequestError ? error.code : error?.name === 'SyntaxError' ? 'InvalidJson' : undefined,
     });
     throw error;
   }
 }
 
-async function readResponsesStream(body, onText, requestId) {
+async function readResponsesStream(body, onText, requestId, accessToken, signal) {
   const consentItems = new Map();
   for await (const data of readEventData(body)) {
     if (data === '[DONE]') break;
@@ -180,14 +180,18 @@ async function readResponsesStream(body, onText, requestId) {
     if (event?.type === 'response.completed' || event?.type === 'response.failed' || event?.type === 'response.incomplete') {
       return { result: event.response, consentItems: [...consentItems.values()] };
     }
-    if (event?.type === 'error') break;
+    if (event?.type === 'error') {
+      const detail = upstreamErrorDetail(event, undefined, accessToken);
+      const message = ['Responses API returned a stream error.', detail].filter(Boolean).join(' ');
+      throw Object.assign(new RequestError(502, message, requestId), { code: event.error?.code ?? event.code });
+    }
     if (event?.type === 'response.output_item.done' && event.item?.type === 'oauth_consent_request') {
       consentItems.set(event.item.id ?? event.output_index, event.item);
     }
     if ((event?.type === 'response.output_text.delta' || event?.type === 'response.refusal.delta') &&
         typeof event.delta === 'string' && event.delta) {
-      onText(event.delta, Number.isInteger(event.output_index) ? event.output_index : 0,
-        Number.isInteger(event.content_index) ? event.content_index : 0);
+      await onText(event.delta, Number.isInteger(event.output_index) ? event.output_index : 0,
+        Number.isInteger(event.content_index) ? event.content_index : 0, signal);
     }
   }
   throw new RequestError(502, 'The agent did not complete its response.', requestId);

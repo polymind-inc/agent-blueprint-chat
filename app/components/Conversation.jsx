@@ -4,15 +4,27 @@ import { ToolCallList } from './ToolCallList.jsx';
 
 export function Conversation({ agent, messages, pending, partialReply, signInAvailable, busy, onAdd, onSignIn }) {
   const container = useRef(null);
+  const followingBottom = useRef(true);
   const showAdd = !agent && onAdd;
   const visibleMessages = pending ? [...messages, { role: 'user', text: pending }] : messages;
   if (pending && partialReply) visibleMessages.push({ role: 'assistant', text: partialReply, streaming: true });
   useLayoutEffect(() => {
-    container.current.scrollTop = container.current.scrollHeight;
+    followingBottom.current = true;
+  }, [agent?.id]);
+  useLayoutEffect(() => {
+    if (pending) followingBottom.current = true;
+  }, [pending]);
+  useLayoutEffect(() => {
+    if (followingBottom.current) container.current.scrollTop = container.current.scrollHeight;
   }, [agent?.id, messages, pending, partialReply]);
 
+  function handleScroll(event) {
+    const { scrollHeight, clientHeight, scrollTop } = event.currentTarget;
+    followingBottom.current = scrollHeight - clientHeight - scrollTop <= 24;
+  }
+
   return (
-    <div ref={container} className="conversation">
+    <div ref={container} className="conversation" onScroll={handleScroll}>
       <div className="content">
         {visibleMessages.length === 0 && (
           <section className="empty">
