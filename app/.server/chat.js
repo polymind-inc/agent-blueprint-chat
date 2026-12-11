@@ -457,8 +457,7 @@ export function createChatService({
         const timedOut = error?.name === 'TimeoutError' || error?.cause?.name === 'TimeoutError';
         debug?.finish(timedOut ? 'timeout' : 'failed');
         // An upstream failure can arrive after a tool has run. Only retry a known admission rejection.
-        const rejected = error instanceof ApprovalRejection ||
-          (error instanceof RequestError && [401, 403, 429].includes(error.status));
+        const rejected = error instanceof ApprovalRejection;
         if (approvalDispatched && !rejected) {
           approval.status = 'uncertain';
           const cause = error instanceof RequestError ? error.cause : error;

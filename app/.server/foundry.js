@@ -215,7 +215,10 @@ async function readResponsesStream(body, onText, requestId, accessToken, signal)
     }
     if (event?.type === 'response.output_item.done' &&
         ['oauth_consent_request', 'mcp_approval_request'].includes(event.item?.type)) {
-      interactionItems.set(event.item.id ?? event.output_index, event.item);
+      const key = event.item.id ?? event.output_index;
+      const outputIndex = Number.isInteger(event.output_index) && event.output_index >= 0
+        ? event.output_index : interactionItems.get(key)?.outputIndex;
+      interactionItems.set(key, { item: event.item, outputIndex });
     }
     if ((event?.type === 'response.output_text.delta' || event?.type === 'response.refusal.delta') &&
         typeof event.delta === 'string' && event.delta) {
@@ -250,19 +253,26 @@ export async function invokeAgent(agent, accessToken, input, thread, fetcher = f
   const output = Array.isArray(result?.output) ? result.output : [];
   const hasResponseId = typeof result?.id === 'string' && Boolean(result.id);
   const completed = hasResponseId && result.status === 'completed';
-  const interactions = hasResponseId && (completed || result.status === 'incomplete') ? [...output, ...interactionItems] : [];
-  const consentLinks = responseConsentLinks(interactions, privateValues);
+  const hasInteractions = hasResponseId && (completed || result.status === 'incomplete');
+  const finalItems = hasInteractions ? output : [];
+  const streamedItems = hasInteractions ? interactionItems : [];
+  const consentLinks = responseConsentLinks([...finalItems, ...streamedItems.map(({ item }) => item)], privateValues);
   const approvalItems = new Map();
-  for (const item of interactions) {
-    if (item?.type === 'mcp_approval_request' && typeof item.id === 'string' && item.id &&
-        !approvalItems.has(item.id)) approvalItems.set(item.id, item);
+  for (const { item, outputIndex } of [...finalItems.map((item, outputIndex) => ({ item, outputIndex })), ...streamedItems]) {
+    if (item?.type !== 'mcp_approval_request' || typeof item.id !== 'string' || !item.id) continue;
+    const previous = approvalItems.get(item.id);
+    approvalItems.set(item.id, { item: previous?.item ?? item, outputIndex: outputIndex ?? previous?.outputIndex });
   }
-  const approvals = [...approvalItems.values()].map(item => {
+  // A compact final output can repeat a streamed item at a different array index.
+  const orderedApprovals = [...approvalItems.values()]
+    .sort((a, b) => (a.outputIndex ?? Infinity) - (b.outputIndex ?? Infinity))
+    .map(({ item }) => item);
+  const approvals = orderedApprovals.map(item => {
     const [{ name, serverLabel }] = collectResponseTools([item], privateValues);
     return { requestId: item.id, name, serverLabel };
   });
   const tools = collectResponseTools([...output,
-    ...[...approvalItems.values()].filter(item => !output.includes(item)),
+    ...orderedApprovals.filter(item => !output.includes(item)),
   ], privateValues);
   let outcome = completed ? 'succeeded' : 'failed';
   if (consentLinks.length) outcome = 'awaiting-consent';

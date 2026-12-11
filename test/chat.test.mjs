@@ -374,9 +374,9 @@ test('Responses MCP approvals resume the pending response with one decision per 
       const result = { id: 'pending-response', status: 'incomplete', output: [first] };
       const headers = { 'x-agent-session-id': 'approval-session' };
       return body.stream ? stream([
-        { type: 'response.output_item.done', output_index: 0, item: first },
         { type: 'response.output_item.done', output_index: 1, item: second },
-        { type: 'response.incomplete', response: result },
+        { type: 'response.output_item.done', output_index: 0, item: first },
+        { type: 'response.incomplete', response: { ...result, output: [second] } },
       ], headers) : Response.json(result, { headers });
     }
     if (body.input.length === 1) {
@@ -384,7 +384,9 @@ test('Responses MCP approvals resume the pending response with one decision per 
       if (continuationFailure === 'rejected after disconnect') {
         rejectingStarted.resolve();
         await finishRejecting.promise;
-        return new Response(null, { status: 429, headers: { 'x-ms-request-id': 'rejected-approval' } });
+        return Response.json({ error: { code: 'AgentEndpointNotFound' } }, {
+          status: 404, headers: { 'x-ms-request-id': 'rejected-approval' },
+        });
       }
       if (continuationFailure === 'network') throw new TypeError(`Failed to fetch (${options.headers.authorization})`);
       if (continuationFailure === 'invalid JSON') return new Response('sensitive-malformed-payload');
@@ -418,7 +420,9 @@ test('Responses MCP approvals resume the pending response with one decision per 
       ],
       previous_response_id: 'pending-response', agent_session_id: 'approval-session', stream: true, store: true,
     });
-    if (++submissions === 1) return new Response(null, { status: 429 });
+    if (++submissions === 1) {
+      return Response.json({ error: { code: 'invalid_type' } }, { status: 400 });
+    }
     started.resolve();
     await continuation.promise;
     return stream([
@@ -463,11 +467,11 @@ test('Responses MCP approvals resume the pending response with one decision per 
   assert.equal(submissions, 0);
 
   const failed = await request('/api/approval', decision, origin, eventStreamType);
-  assert.equal((await readEvents(failed.response)).at(-1).status, 429);
+  assert.equal((await readEvents(failed.response)).at(-1).status, 400);
   const pendingAfterRejection = await getApproval();
   assert.equal(pendingAfterRejection.id, result.approval.id);
   assert.equal(pendingAfterRejection.status, 'pending');
-  assert.match(pendingAfterRejection.failure, /rate limit.*decisions were not applied/i);
+  assert.match(pendingAfterRejection.failure, /request parameters.*decisions were not applied/i);
 
   const resumed = await request('/api/approval', decision, origin, eventStreamType);
   await started.promise;
@@ -595,6 +599,9 @@ test('MCP approval preserves confirmed HTTP rejections and blocks replay after a
     { status: 404, code: 'AgentEndpointNotFound', outcome: 'pending', message: /could not find the agent endpoint/ },
     { status: 400, code: 'content_filter', outcome: 'uncertain', message: /may already have run.*HTTP 400/ },
     { status: 404, code: 'not_found', outcome: 'uncertain', message: /may already have run.*HTTP 404/ },
+    { status: 401, code: 'unauthorized', outcome: 'uncertain', message: /may already have run/ },
+    { status: 403, code: 'forbidden', outcome: 'uncertain', message: /may already have run/ },
+    { status: 429, code: 'rate_limit_exceeded', outcome: 'uncertain', message: /may already have run/ },
   ];
   let scenario;
   let submissions = 0;
