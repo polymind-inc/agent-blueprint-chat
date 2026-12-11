@@ -111,23 +111,18 @@ test('server-rendered chat displays one undecided choice per pending approval', 
     vite.ssrLoadModule('/app/components/Conversation.jsx'), import('react'), import('react-dom/server'),
   ]);
   const messages = [{ role: 'user', text: 'Use both tools' }, { role: 'assistant', text: '' }];
-  const requests = ['docs/one.md', 'docs/two.md'].map(path => ({
-    name: 'lookup', serverLabel: 'sample-mcp', details: [{ label: 'Path', value: path }], canApprove: true,
-  }));
+  const tool = { name: 'lookup', serverLabel: 'sample-mcp' };
+  const requests = [tool, tool];
   const agent = { approval: { id: 'pending', status: 'pending', requests } };
   const html = renderToString(createElement(Conversation, { agent, messages }));
   assert.match(html, /Tool approval required/);
   assert.match(html, /<legend>Call 1 .*lookup.*sample-mcp<\/legend>/);
   assert.match(html, /<legend>Call 2 .*lookup.*sample-mcp<\/legend>/);
-  assert.match(html, /<dt>Path<\/dt><dd>docs\/one\.md<\/dd>/);
-  assert.match(html, /<dt>Path<\/dt><dd>docs\/two\.md<\/dd>/);
+  assert.match(html, /Approving allows the tool to run/);
   assert.equal(html.match(/type="radio"/g)?.length, 4);
   assert.doesNotMatch(html, /checked=/);
   assert.match(html, /<button[^>]*disabled=""[^>]*>Submit decisions<\/button>/);
-  requests[1].canApprove = false;
-  const restricted = renderToString(createElement(Conversation, { agent, messages }));
-  assert.match(restricted, /Only Deny is available/);
-  assert.match(restricted, /<input[^>]*disabled=""[^>]*type="radio"|<input[^>]*type="radio"[^>]*disabled=""/);
+  assert.doesNotMatch(html, /<input[^>]*disabled=/);
   agent.approval.status = 'submitting';
   const submitting = renderToString(createElement(Conversation, { agent, messages, reconcilingApproval: true }));
   assert.equal(submitting.match(/<fieldset disabled=""/g)?.length, 2);

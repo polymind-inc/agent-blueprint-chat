@@ -22,7 +22,7 @@ function approvalState(thread) {
   if (!approval) return null;
   return {
     id: approval.id, status: approval.status,
-    requests: approval.requests.map(({ name, serverLabel, details, canApprove }) => ({ name, serverLabel, details, canApprove })),
+    requests: approval.requests.map(({ name, serverLabel }) => ({ name, serverLabel })),
   };
 }
 
@@ -399,9 +399,6 @@ export function createChatService({
       if (!Array.isArray(decisions) || decisions.length !== requests.length ||
           decisions.some(decision => typeof decision !== 'boolean')) {
         throw new RequestError(400, 'Approve or deny each requested tool call.');
-      }
-      if (requests.some(({ canApprove }, index) => decisions[index] && !canApprove)) {
-        throw new RequestError(400, 'Deny tool calls whose full details are unavailable.');
       }
       input = requests.map(({ requestId }, index) => ({
         type: 'mcp_approval_response', approval_request_id: requestId, approve: decisions[index],

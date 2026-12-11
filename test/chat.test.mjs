@@ -438,14 +438,10 @@ test('Responses MCP approvals resume the pending response with one decision per 
   const initial = await request('/api/chat', chatInput, origin, eventStreamType);
   const [{ result }] = await readEvents(initial.response);
   assert.equal(result.debugRuns[0].outcome, 'awaiting-approval');
-  const firstRequest = { name: 'lookup', serverLabel: 'sample-mcp', details: [{ label: 'Path', value: firstPath }], canApprove: true };
+  const firstRequest = { name: 'lookup', serverLabel: 'sample-mcp' };
   assert.equal(result.approval.status, 'pending');
-  assert.deepEqual(result.approval.requests, [
-    firstRequest,
-    { name: 'lookup', serverLabel: 'sample-mcp', details: [{ label: 'Path', value: 'docs/second.md' }], canApprove: false },
-  ]);
-  assert.doesNotMatch(JSON.stringify(result), /raw-authorization|hidden-value/);
-  assert.doesNotMatch(JSON.stringify({ messages: result.messages, debugRuns: result.debugRuns }), /docs\//);
+  assert.deepEqual(result.approval.requests, [firstRequest, firstRequest]);
+  assert.doesNotMatch(JSON.stringify(result), /raw-authorization|hidden-value|docs\//);
   assert.deepEqual(await getApproval(), result.approval);
 
   const decision = { agentId, approvalId: result.approval.id, decisions: [true, false] };
@@ -456,7 +452,6 @@ test('Responses MCP approvals resume the pending response with one decision per 
   assert.equal((await request('/api/chat', chatInput)).response.status, 409);
   assert.equal((await request('/api/approval', { ...decision, decisions: [true] })).response.status, 400);
   assert.equal((await request('/api/approval', { ...decision, decisions: [true, 'false'] })).response.status, 400);
-  assert.equal((await request('/api/approval', { ...decision, decisions: [true, true] })).response.status, 400);
   assert.equal(submissions, 0);
 
   const failed = await request('/api/approval', decision, origin, eventStreamType);
@@ -528,76 +523,42 @@ test('Responses MCP approvals resume the pending response with one decision per 
   assert.equal(singleSubmissions, 6);
 });
 
-test('MCP write calls with hidden content can only be denied', async () => {
-  const path = 'docs/shared.md';
-  const writes = ['private first draft', 'private second draft'].map((contents, index) => ({
-    type: 'mcp_approval_request', id: `write-${index}`, name: 'write_file', server_label: 'files',
-    arguments: JSON.stringify({ path, contents }),
+test('MCP decisions work for arbitrary tool arguments without exposing them', async () => {
+  const syntheticValues = [
+    'docs/glpat-' + 'A'.repeat(20) + '.txt',
+    'docs/npm_' + 'B'.repeat(36) + '.txt',
+    'private file content with an arbitrary secret',
+  ];
+  const output = syntheticValues.map((value, index) => ({
+    type: 'mcp_approval_request', id: 'custom-' + index, name: 'custom_write', server_label: 'sample-mcp',
+    arguments: JSON.stringify({ custom: { value, index } }),
   }));
   const submissions = [];
   const mock = mockEntra((_url, options) => {
     const { input } = JSON.parse(options.body);
-    if (!Array.isArray(input)) return Response.json({ id: 'write-request', status: 'completed', output: writes });
+    if (typeof input === 'string') return Response.json({ id: 'custom-request', status: 'completed', output });
     submissions.push(input);
-    return Response.json({ id: 'write-decision', status: 'completed', output: [] });
+    return Response.json({ id: 'custom-decision', status: 'completed', output: [] });
   });
   const request = start(mock.fetcher, undefined, entra.clientId)();
   await request('/api/state');
-  const { id: agentId } = await addAgent(request, responsesRegistration('file-agent'));
+  const { id: agentId } = await addAgent(request, responsesRegistration('custom-agent'));
   await signIn(request, mock, agentId);
   await request('/api/debug', { agentId, enabled: true });
-  const { data } = await request('/api/chat', { agentId, message: 'Use the file tool' });
-  assert.deepEqual(data.approval.requests, writes.map(() => ({
-    name: 'write_file', serverLabel: 'files', details: [{ label: 'Path', value: path }], canApprove: false,
-  })));
-  assert.doesNotMatch(JSON.stringify(data), /private (first|second) draft/);
-  assert.doesNotMatch(JSON.stringify(data.debugRuns), /docs\/shared/);
 
-  const decision = { agentId, approvalId: data.approval.id, decisions: [false, true] };
-  const denied = await request('/api/approval', decision);
-  assert.equal(denied.response.status, 400);
-  assert.deepEqual(submissions, []);
-  const resolved = await request('/api/approval', { ...decision, decisions: [false, false] });
-  assert.equal(resolved.response.status, 200);
-  assert.deepEqual(submissions, [writes.map(({ id }) => ({
-    type: 'mcp_approval_response', approval_request_id: id, approve: false,
-  }))]);
-});
-
-test('MCP approval hides credentials embedded in paths and refuses to approve those calls', async () => {
-  const syntheticSecrets = [
-    'ghp_' + 'A'.repeat(36), 'github_pat_' + 'B'.repeat(24), 'sk-proj-' + 'C'.repeat(36),
-  ];
-  const ordinaryPath = 'docs/task-prepare-the-long-file-for-release-notes.md';
-  const paths = [...syntheticSecrets.map(value => 'docs/upload' + value + '.txt'), ordinaryPath];
-  const output = paths.map((path, index) => ({
-    type: 'mcp_approval_request', id: 'read-' + index, name: 'read_file', server_label: 'files',
-    arguments: JSON.stringify({ path }),
-  }));
-  const mock = mockEntra((_url, options) => {
-    assert.equal(typeof JSON.parse(options.body).input, 'string');
-    return Response.json({ id: 'read-request', status: 'completed', output });
-  });
-  const request = start(mock.fetcher, undefined, entra.clientId)();
-  await request('/api/state');
-  const { id: agentId } = await addAgent(request, responsesRegistration('path-agent'));
-  await signIn(request, mock, agentId);
-  const { data } = await request('/api/chat', { agentId, message: 'Read the files' });
-  const restored = (await request('/api/state')).data.agents.find(item => item.id === agentId).approval;
-
+  const { data } = await request('/api/chat', { agentId, message: 'Use the custom tool' });
+  const state = (await request('/api/state')).data;
+  const restored = state.agents.find(agent => agent.id === agentId).approval;
   assert.deepEqual(restored, data.approval);
-  for (const [index, secret] of syntheticSecrets.entries()) {
-    assert.equal(JSON.stringify({ data, restored }).includes(secret), false);
-    assert.deepEqual(restored.requests[index], {
-      name: 'read_file', serverLabel: 'files', details: [], canApprove: false,
-    });
-    const decisions = paths.map((_, requestIndex) => requestIndex === index);
-    const denied = await request('/api/approval', { agentId, approvalId: restored.id, decisions });
-    assert.equal(denied.response.status, 400);
-  }
-  assert.deepEqual(restored.requests.at(-1), {
-    name: 'read_file', serverLabel: 'files', details: [{ label: 'Path', value: ordinaryPath }], canApprove: true,
-  });
+  assert.deepEqual(restored.requests, output.map(() => ({ name: 'custom_write', serverLabel: 'sample-mcp' })));
+  for (const value of syntheticValues) assert.equal(JSON.stringify({ data, state }).includes(value), false);
+
+  const decisions = [true, false, true];
+  const result = await request('/api/approval', { agentId, approvalId: restored.id, decisions });
+  assert.equal(result.response.status, 200);
+  assert.deepEqual(submissions, [output.map(({ id }, index) => ({
+    type: 'mcp_approval_response', approval_request_id: id, approve: decisions[index],
+  }))]);
 });
 
 test('HTTPS hosting keeps shared agent registrations behind tenant sign-in', async () => {
