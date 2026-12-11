@@ -351,6 +351,104 @@ test('Responses OAuth consent links survive streaming and allow a follow-up usin
   assert.deepEqual(json.data.messages.at(-1).consentLinks, [link, secondLink]);
 });
 
+test('Responses MCP approvals resume the pending response with one decision per call', async () => {
+  const first = { type: 'mcp_approval_request', id: 'approval-1', name: 'lookup', server_label: 'sample-mcp',
+    arguments: 'private-approval-arguments' };
+  const second = { ...first, id: 'approval-2', name: 'summarize' };
+  const continuation = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let submissions = 0;
+  const stream = events => new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), {
+    headers: { 'content-type': eventStreamType },
+  });
+  const mock = mockEntra(async (_url, options) => {
+    const body = JSON.parse(options.body);
+    if (typeof body.input === 'string') {
+      const result = { id: 'pending-response', agent_session_id: 'approval-session', status: 'incomplete', output: [first] };
+      return body.stream ? stream([
+        { type: 'response.output_item.done', output_index: 0, item: first },
+        { type: 'response.output_item.done', output_index: 1, item: second },
+        { type: 'response.incomplete', response: result },
+      ]) : Response.json(result);
+    }
+    assert.deepEqual(body, {
+      input: [
+        { type: 'mcp_approval_response', approval_request_id: 'approval-1', approve: true },
+        { type: 'mcp_approval_response', approval_request_id: 'approval-2', approve: false },
+      ],
+      previous_response_id: 'pending-response', agent_session_id: 'approval-session', stream: true, store: true,
+    });
+    if (++submissions === 1) return new Response(null, { status: 429 });
+    started.resolve();
+    await continuation.promise;
+    return stream([
+      { type: 'response.output_text.delta', delta: 'Resumed' },
+      { type: 'response.completed', response: { id: 'resumed-response', status: 'completed', output: [
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Resumed' }] },
+      ] } },
+    ]);
+  });
+  const browser = start(mock.fetcher, undefined, entra.clientId);
+  const request = browser();
+  await request('/api/state');
+  const agent = await addAgent(request, responsesRegistration('approval-agent'));
+  const agentId = agent.id;
+  await signIn(request, mock, agentId);
+  await request('/api/debug', { agentId, enabled: true });
+  const chatInput = { agentId, message: 'Use both tools' };
+  const getApproval = async () => (await request('/api/state')).data.agents.find(item => item.id === agentId).approval;
+  const readEvents = async response => {
+    const events = [];
+    for await (const data of readEventData(response.body)) events.push(JSON.parse(data));
+    return events;
+  };
+  const initial = await request('/api/chat', chatInput, origin, eventStreamType);
+  const [{ result }] = await readEvents(initial.response);
+  assert.equal(result.debugRuns[0].outcome, 'awaiting-approval');
+  assert.deepEqual(result.approval.requests, [
+    { name: 'lookup', serverLabel: 'sample-mcp' }, { name: 'summarize', serverLabel: 'sample-mcp' },
+  ]);
+  assert.doesNotMatch(JSON.stringify(result), /private-approval-arguments/);
+  assert.deepEqual(await getApproval(), result.approval);
+
+  const decision = { agentId, approvalId: result.approval.id, decisions: [true, false] };
+  const other = browser();
+  await other('/api/state');
+  await signIn(other, mock, agentId);
+  assert.equal((await other('/api/approval', decision)).response.status, 409);
+  assert.equal((await request('/api/chat', chatInput)).response.status, 409);
+  assert.equal((await request('/api/approval', { ...decision, decisions: [true] })).response.status, 400);
+  assert.equal((await request('/api/approval', { ...decision, decisions: [true, 'false'] })).response.status, 400);
+
+  const failed = await request('/api/approval', decision, origin, eventStreamType);
+  assert.equal((await readEvents(failed.response)).at(-1).status, 429);
+  assert.deepEqual(await getApproval(), result.approval);
+
+  const resumed = await request('/api/approval', decision, origin, eventStreamType);
+  await started.promise;
+  try {
+    assert.equal((await request('/api/approval', decision)).response.status, 409);
+  } finally {
+    continuation.resolve();
+  }
+  const [delta, final] = await readEvents(resumed.response);
+  assert.equal(delta.delta, 'Resumed');
+  assert.equal(final.status, 200);
+  assert.equal(final.result.approval, null);
+  assert.deepEqual(final.result.messages.map(message => message.role), ['user', 'assistant', 'assistant']);
+  assert.equal(final.result.messages.at(-1).text, 'Resumed');
+  assert.equal((await request('/api/approval', decision)).response.status, 409);
+  assert.equal(submissions, 2);
+
+  const pendingAgain = await request('/api/chat', chatInput);
+  assert.deepEqual(pendingAgain.data.approval.requests, [{ name: 'lookup', serverLabel: 'sample-mcp' }]);
+  await request('/api/reset', { agentId });
+  assert.equal(await getApproval(), null);
+  assert.equal((await request('/api/approval', {
+    ...decision, approvalId: pendingAgain.data.approval.id, decisions: [true],
+  })).response.status, 409);
+});
+
 test('HTTPS hosting keeps shared agent registrations behind tenant sign-in', async () => {
   const appOrigin = 'https://chat.example.azurewebsites.net';
   const clientSecret = 'test-client-secret';
@@ -499,7 +597,10 @@ test('Responses tool calls appear in chat and debug without exposing arguments, 
       { type: 'reasoning', summary: ['private-reasoning'] },
       { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Public reply' }] },
     ];
-    if (input === 'tool only') output.pop();
+    if (input === 'tool only') {
+      output.splice(-3, 1);
+      output.pop();
+    }
     return Response.json({ id: 'responses_tool_test', status: input === 'failed response' ? 'failed' : 'completed', output });
   });
   const request = start(mock.fetcher, undefined, entra.clientId, undefined, secret)();
@@ -520,6 +621,7 @@ test('Responses tool calls appear in chat and debug without exposing arguments, 
     { type: 'mcp_approval_request', name: 'write_file', status: 'approval-required', itemId: 'approval_1', resultIncluded: false },
   ]);
   assert.doesNotMatch(JSON.stringify(first), /private-|token-api:\/\//);
+  await request('/api/reset', { agentId: agent.id });
   await request('/api/debug', { agentId: agent.id, enabled: true });
   const second = await send('tool only');
   assert.match(second.data.messages.at(-1).text, /tool activity without a text reply/);

@@ -103,3 +103,21 @@ test('server-rendered chat displays OAuth consent links with separate-tab naviga
   assert.match(html, /Authorize access/);
   assert.match(html, /resend your message/);
 });
+
+test('server-rendered chat displays one undecided choice per pending approval', async t => {
+  const vite = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
+  t.after(() => vite.close());
+  const [{ Conversation }, { createElement }, { renderToString }] = await Promise.all([
+    vite.ssrLoadModule('/app/components/Conversation.jsx'), import('react'), import('react-dom/server'),
+  ]);
+  const messages = [{ role: 'user', text: 'Use both tools' }, { role: 'assistant', text: '' }];
+  const agent = { approval: { id: 'pending', requests: [{ name: 'lookup', serverLabel: 'sample-mcp' }, { name: 'summarize' }] } };
+  const html = renderToString(createElement(Conversation, { agent, messages }));
+  assert.match(html, /Tool approval required/);
+  assert.match(html, /<legend>lookup.*sample-mcp<\/legend>/);
+  assert.match(html, /<legend>summarize<\/legend>/);
+  assert.equal(html.match(/type="radio"/g)?.length, 4);
+  assert.doesNotMatch(html, /checked=/);
+  assert.match(html, /<button[^>]*disabled=""[^>]*>Submit decisions<\/button>/);
+  assert.doesNotMatch(renderToString(createElement(Conversation, { messages })), /Tool approval required/);
+});

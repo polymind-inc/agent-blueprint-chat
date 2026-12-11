@@ -18,7 +18,7 @@ export function App({ initialState, initialSearch }) {
   const [state, setState] = useState(initialState);
   const [selected, setSelected] = useState(initialAgent?.id ?? null);
   const [draft, setDraft] = useState(initialAgent?.draft ?? '');
-  const [pending, setPending] = useState('');
+  const [pending, setPending] = useState(null);
   const [partialReply, setPartialReply] = useState('');
   const [error, setError] = useState(() => authError(initialParams));
   const [busy, setBusy] = useState(false);
@@ -29,7 +29,8 @@ export function App({ initialState, initialSearch }) {
   const focusComposer = useRef(false);
   const drafts = useRef(new Map());
   const agent = state.agents.find(item => item.id === selected);
-  const canSend = Boolean(agent?.connected) && !busy;
+  const canInteract = Boolean(agent?.connected) && !busy;
+  const canSend = canInteract && !agent.approval;
   const messages = agent?.messages ?? noMessages;
   const home = !messages.length && !pending;
   const debugVisible = Boolean(debugOpen && agent?.connected);
@@ -128,7 +129,7 @@ export function App({ initialState, initialSearch }) {
     setError('');
     try {
       const result = await requestApi('reset', { agentId: agent.id });
-      updateAgent(agent.id, { messages: result.messages, draft: undefined });
+      updateAgent(agent.id, { messages: result.messages, approval: result.approval, draft: undefined });
       setDraft('');
     } catch (failure) {
       setError(failure.message);
@@ -150,30 +151,34 @@ export function App({ initialState, initialSearch }) {
     }
   }
 
-  async function send(event) {
+  function send(event) {
     event.preventDefault();
     const submittedDraft = draft;
     const message = submittedDraft.trim();
     if (!canSend || !message) return;
-    setBusy(true);
     setDraft('');
-    setPending(message);
+    return runTurn('chat', { message }, submittedDraft);
+  }
+
+  async function runTurn(operation, payload, submittedDraft) {
+    setBusy(true);
+    setPending({ message: payload.message });
     setError('');
     try {
-      const result = await requestApi('chat', { agentId: agent.id, message },
+      const result = await requestApi(operation, { agentId: agent.id, ...payload },
         agent.protocol === 'responses' ? setPartialReply : undefined);
       if (result.authorizeUrl) {
         navigate(result.authorizeUrl);
         return;
       }
       updateAgent(agent.id, {
-        messages: result.messages, singleTurn: result.singleTurn, draft: undefined,
+        messages: result.messages, singleTurn: result.singleTurn, approval: result.approval, draft: undefined,
         debugRuns: result.debugRuns ?? agent.debugRuns,
       });
     } catch (failure) {
-      setDraft(submittedDraft);
+      if (submittedDraft !== undefined) setDraft(submittedDraft);
       if (failure.debugRuns) updateAgent(agent.id, { debugRuns: failure.debugRuns });
-      if (failure.status === 401) {
+      if (failure.status === 401 || failure.status === 409) {
         const current = await requestApi('state').catch(() => null);
         if (current) {
           setState(current);
@@ -184,7 +189,7 @@ export function App({ initialState, initialSearch }) {
     } finally {
       if (!navigating.current) {
         focusComposer.current = true;
-        setPending('');
+        setPending(null);
         setPartialReply('');
         setBusy(false);
       }
@@ -211,10 +216,11 @@ export function App({ initialState, initialSearch }) {
           {agent && <div className="toolbar-actions">
             {agent.connected && <button type="button" className="secondary debug-toggle" aria-expanded={debugVisible}
               aria-controls={debugVisible ? 'debug-panel' : undefined} onClick={() => setDebugOpen(open => !open)}>Debug</button>}
-            <button type="button" className="secondary" disabled={!canSend || !messages.length} onClick={resetConversation}>New chat</button>
+            <button type="button" className="secondary" disabled={!canInteract || !messages.length} onClick={resetConversation}>New chat</button>
           </div>}
         </header>
         <Conversation agent={agent} messages={messages} pending={pending} partialReply={partialReply}
+          onApproval={decisions => runTurn('approval', { approvalId: agent.approval.id, decisions })}
           signInAvailable={state.signInAvailable} busy={busy}
           onAdd={state.registrationLocked ? undefined : add} onSignIn={handleAccount} />
         <footer className="composer-area">
@@ -225,7 +231,7 @@ export function App({ initialState, initialSearch }) {
               <textarea id="message" ref={messageInput} rows={2} maxLength={4000} placeholder="Type a message" required disabled={!canSend}
                 value={draft} onChange={event => setDraft(event.target.value)} onKeyDown={handleComposerKey} />
               <div className="composer-actions">
-                <p className="hint">Enter to send · Shift + Enter for a new line</p>
+                <p className="hint">{agent.approval ? 'Resolve the tool approval to continue.' : 'Enter to send · Shift + Enter for a new line'}</p>
                 <button type="submit" id="send" className="primary" aria-label="Send" disabled={!canSend || !draft.trim()}>
                   <span aria-hidden="true">↑</span>
                 </button>
