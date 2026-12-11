@@ -163,7 +163,8 @@ async function postToAgent(agent, accessToken, body, fetcher, debug, stage = 'fo
     const { result, consentItems } = onText && isEventStream(response)
       ? await readResponsesStream(response.body, onText, requestId, accessToken, upstreamSignal)
       : { result: await response.json() };
-    return { result, requestId, consentItems };
+    const agentSessionId = response.headers.get('x-agent-session-id');
+    return { result, requestId, consentItems, agentSessionId };
   } catch (error) {
     debug?.step('response', error?.name === 'TimeoutError' ? 'timeout' : 'failed', {
       code: error instanceof RequestError ? error.code : error?.name === 'SyntaxError' ? 'InvalidJson' : undefined,
@@ -216,7 +217,8 @@ export async function invokeAgent(agent, accessToken, input, thread, fetcher = f
   const body = { input, stream: Boolean(onText), store: true };
   if (thread.responseId) body.previous_response_id = thread.responseId;
   if (thread.agentSessionId) body.agent_session_id = thread.agentSessionId;
-  const { result, requestId, consentItems = [] } = await postToAgent(agent, accessToken, body, fetcher, debug, undefined, { onText, signal });
+  const { result, requestId, consentItems = [], agentSessionId } = await postToAgent(
+    agent, accessToken, body, fetcher, debug, undefined, { onText, signal });
   const output = Array.isArray(result?.output) ? result.output : [];
   const tools = collectResponseTools(output, privateValues);
   const hasResponseId = typeof result?.id === 'string' && Boolean(result.id);
@@ -242,7 +244,7 @@ export async function invokeAgent(agent, accessToken, input, thread, fetcher = f
     tools: tools.length ? tools : undefined,
     consentLinks: consentLinks.length ? consentLinks : undefined,
     responseId: result.id,
-    agentSessionId: result.agent_session_id ?? thread.agentSessionId,
+    agentSessionId: agentSessionId || result.agent_session_id || thread.agentSessionId,
   };
 }
 

@@ -150,10 +150,9 @@ test('Responses chat displays deltas before completion and commits only complete
     const body = JSON.parse(options.body);
     assert.equal(options.headers.accept, eventStreamType);
     assert.equal(body.stream, true);
-    if (body.input !== 'First turn') {
-      assert.equal(body.previous_response_id, 'response-1');
-      assert.equal(body.agent_session_id, 'session-1');
-    }
+    const firstTurn = body.input === 'First turn';
+    assert.equal(body.previous_response_id, firstTurn ? undefined : 'response-1');
+    assert.equal(body.agent_session_id, firstTurn ? undefined : 'session-1');
     return new Response(new ReadableStream({
       start(controller) {
         upstream = controller;
@@ -168,7 +167,8 @@ test('Responses chat displays deltas before completion and commits only complete
         controller.enqueue(delta.slice(split, -3));
         controller.enqueue(delta.slice(-3));
       },
-    }), { headers: { 'content-type': eventStreamType, 'x-ms-request-id': 'stream-request' } });
+    }), { headers: { 'content-type': eventStreamType, 'x-ms-request-id': 'stream-request',
+      'x-agent-session-id': firstTurn ? 'session-1' : 'uncommitted-session' } });
   });
   const request = start(mock.fetcher, undefined, entra.clientId)();
   await request('/api/state');
@@ -187,7 +187,7 @@ test('Responses chat displays deltas before completion and commits only complete
   assert.equal((await state()).draft, 'First turn');
   assert.equal((await request('/api/reset', { agentId: agent.id })).response.status, 409);
   upstream.enqueue(frame({ type: 'response.completed', response: {
-    id: 'response-1', agent_session_id: 'session-1', status: 'completed', output: [
+    id: 'response-1', status: 'completed', output: [
       { type: 'function_call', name: 'lookup', arguments: 'private-arguments' },
       { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'こんにちは、世界' }] },
     ],
@@ -656,13 +656,15 @@ test('delegated Blueprint tokens and continuations stay bound to their agent', a
   const hostedRegistration = responsesRegistration('hosted');
   const invocations = [];
   const mock = mockEntra(async (url, options) => {
-    invocations.push({ url, auth: options.headers.authorization, body: JSON.parse(options.body) });
-    if (invocations.at(-1).body.input === 'Denied test') {
+    const body = JSON.parse(options.body);
+    invocations.push({ url, auth: options.headers.authorization, body });
+    if (body.input === 'Denied test') {
       return Response.json({}, { status: 403, headers: { 'x-ms-request-id': 'denied-request' } });
     }
     const hosted = url === hostedRegistration.endpointUrl;
     return Response.json({
-      status: 'completed', id: `resp_${invocations.length}`, agent_session_id: hosted ? 'session_hosted' : undefined,
+      status: 'completed', id: `resp_${invocations.length}`,
+      agent_session_id: hosted ? body.agent_session_id ?? `session_${invocations.length}` : undefined,
       output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Reply' }] }],
     });
   });
@@ -694,7 +696,7 @@ test('delegated Blueprint tokens and continuations stay bound to their agent', a
   assert.equal(invocations[0].url, prompt.endpointUrl);
   assert.equal(invocations[2].url, hosted.endpointUrl);
   assert.deepEqual(invocations.map(call => call.body.previous_response_id), [undefined, 'resp_1', undefined, 'resp_3']);
-  assert.deepEqual(invocations.map(call => call.body.agent_session_id), [undefined, undefined, undefined, 'session_hosted']);
+  assert.deepEqual(invocations.map(call => call.body.agent_session_id), [undefined, undefined, undefined, 'session_3']);
   const denied = await request('/api/chat', { agentId: hosted.id, message: 'Denied test' });
   assert.equal(denied.response.status, 403);
   assert.equal(denied.data.requestId, 'denied-request');
@@ -705,6 +707,10 @@ test('delegated Blueprint tokens and continuations stay bound to their agent', a
   assert.deepEqual((await request('/api/state')).data.agents.map(agent => agent.messages.length), [4, 0]);
   await request('/api/chat', { agentId: hosted.id, message: 'New question' });
   assert.deepEqual(invocations.at(-1).body, { input: 'New question', stream: false, store: true });
+  const followUp = await request('/api/chat', { agentId: hosted.id, message: 'New chat follow-up' });
+  assert.equal(followUp.response.status, 200);
+  assert.equal(invocations.at(-1).body.previous_response_id, 'resp_6');
+  assert.equal(invocations.at(-1).body.agent_session_id, 'session_6');
   assert.deepEqual(mock.tokenCalls.map(call => call.body.get('scope')), ['openid profile offline_access', ...agents.map(agent => agent.scope)]);
   assert.ok(mock.tokenCalls.every(({ body }) => new URLSearchParams(body.toString()).get('client_secret') === clientSecret));
 });
