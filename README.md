@@ -1,139 +1,128 @@
 # Agent Blueprint Chat
 
-Agent Blueprint Chat is a chat UI for testing Microsoft Foundry agents that use **Agent Blueprint** authorization. It supports Responses API v1 and A2A v1.0, with Microsoft Entra ID sign-in and a per-agent debug panel.
+Chat with your Microsoft Foundry agents using your Microsoft Entra ID account. Agent Blueprint Chat lets you try an agent in your browser, send follow-up messages, and inspect request diagnostics when a reply fails.
+
+Deploy the chat app to Azure Container Apps Express, then connect a Foundry agent that has Agent Blueprint authorization and either Responses API v1 or A2A v1.0 enabled.
+
+[Deploy to Azure](#deploy-to-azure) · [Connect an agent](#connect-a-foundry-agent) · [Troubleshoot](#inspect-and-troubleshoot-requests) · [Run locally (optional)](#run-locally-optional)
 
 ## Deploy to Azure
 
+The deployment creates a public HTTPS URL and runs one replica on Azure Container Apps Express with consumption-based compute. [Azure Container Apps Express](https://learn.microsoft.com/en-us/azure/container-apps/express-overview)
+
+### Create a Microsoft Entra app registration
+
+1. In the [Microsoft Entra admin center](https://entra.microsoft.com/), switch to the tenant whose users will sign in. Open **Entra ID → App registrations → New registration**.
+2. Enter a name, such as **Agent Blueprint Chat**, and choose the single-tenant option under **Supported account types**. Leave **Redirect URI** blank for now. The deployment provides the URL in a later step. Select **Register**. [App registration guide](https://learn.microsoft.com/en-gb/entra/identity-platform/quickstart-register-app)
+3. On the app registration’s **Overview** page, copy the **Directory (tenant) ID** and **Application (client) ID**.
+4. Open **Certificates & secrets → Client secrets → New client secret**. Enter a description, choose an expiration, and select **Add**. Copy the secret’s **Value** before leaving the page. You’ll enter it in Azure as the client secret. [Client secret guide](https://learn.microsoft.com/en-us/entra/identity-platform/how-to-add-credentials)
+
+### Create the Azure deployment
+
 [![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fpolymind-inc%2Fagent-blueprint-chat%2Fmaster%2Fazuredeploy.json)
 
-The [ARM template](azuredeploy.json), generated from [`azuredeploy.bicep`](azuredeploy.bicep), creates an [Azure Container Apps Express](https://learn.microsoft.com/en-us/azure/container-apps/express-overview) environment and app with public HTTPS ingress. It keeps one replica running to preserve in-memory sessions between requests. The replica uses consumption-based compute.
+1. Select **Deploy to Azure**. Choose your subscription, resource group, and an Express-supported region. If your agent requires VNet egress, [configure it before creating the deployment](#configure-virtual-network-egress).
+2. Enter the **Directory (tenant) ID** for `entraTenantId`, the **Application (client) ID** for `entraClientId`, and the client secret **Value** for `entraClientSecret`. Select **Review + create**, then **Create**.
 
-1. In Microsoft Entra ID, create a single-tenant app registration and a client secret. Copy the **Directory (tenant) ID**, **Application (client) ID**, and client secret **Value**.
-2. Select **Deploy to Azure**, choose a subscription and resource group, and select an Express-supported region. Enter the three Entra values, then select **Review + create**. **Container Image** defaults to the project's public GitHub Container Registry image. You can specify another public `linux/amd64` image or pin a build by tag or digest.
-3. In the completed deployment's **Outputs**, copy `entraRedirectUri`. In the Entra app registration, open **Authentication** and add that URI to the **Web** platform.
-4. Open `webAppUrl` from the deployment outputs, sign in, and [connect a Foundry agent](#connect-a-foundry-agent).
+### Register the redirect URI and sign in
 
-### Connect the Express environment to a virtual network
+1. When the deployment finishes, open its **Outputs** in the Azure portal and copy `entraRedirectUri`. Use the full HTTPS URI, including `/auth/callback`.
+2. In the same Entra app registration, open **Authentication → Redirect URI configuration → Add Redirect URI**. Select **Web**, paste `entraRedirectUri`, and select **Configure**. [Redirect URI guide](https://learn.microsoft.com/en-us/entra/identity-platform/how-to-add-redirect-uri)
+3. Open `webAppUrl` from the Azure deployment outputs and select **Sign in with Entra ID**. Then [connect your Foundry agent and send a message](#connect-a-foundry-agent).
 
-For VNet egress, prepare a dedicated subnet delegated to `Microsoft.App/environments` in the same region as the Express environment. In the **Deploy to Azure** form, set **Infrastructure Subnet Id** (`infrastructureSubnetId`) to the subnet's full resource ID. Leave it blank to use Azure-managed networking. [Express networking](https://learn.microsoft.com/en-us/azure/container-apps/express-overview#supported-features)
+## Connect a Foundry agent
+
+1. Enable `AgentBlueprint` authorization and your chosen protocol on the agent's stable endpoint. For A2A, configure incoming A2A and an Agent Card. [Agent Blueprint setup](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/configure-agent-endpoint-authorization#configure-agent-blueprint-access-preview) · [Incoming A2A setup](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/enable-agent-to-agent-endpoint)
+2. Configure the chat app's delegated permission and arrange preauthorization or consent as required by your tenant. The default scope is `api://<blueprint-client-id>/access_agent`, where `<blueprint-client-id>` is the agent's `blueprint.client_id`. If you customized the resource URI or permission name, use the full scope. When the endpoint sets `allowed_clients` or `allowed_principals`, check that the chat app's client ID or the signed-in user's object ID satisfies the corresponding rule.
+3. In the sidebar, select **Add agent** and enter the protocol, endpoint URL, and delegated scope. The display name is optional. Create a separate registration for each protocol you want to try. Use **Edit** to update or delete a registration.
+
+Append the protocol path below to this endpoint prefix.
+
+```text
+https://<account>.services.ai.azure.com/api/projects/<project>/agents/<agent>/endpoint/protocols/
+```
+
+| Protocol | Path | What to expect |
+| --- | --- | --- |
+| Responses API v1 | `openai/responses` or `openai/responses?api-version=v1` | Replies appear as they’re generated when streaming is available. Follow-up messages continue the conversation. |
+| A2A v1.0 | `a2a` or `a2a/agentCard/v1.0` | Replies appear when complete. If a Hosted Agent rejects a follow-up because it cannot continue the conversation, the app retries and treats subsequent messages as independent requests. |
+
+### Start a chat
+
+Select the agent in the sidebar, type a message, and select **Send**. Use **New chat** to clear the selected agent’s history in the app and start a fresh conversation. Microsoft Foundry manages retention for data sent to the service.
+
+### Complete consent and resume a chat
+
+- If Entra requests additional consent for the agent scope, complete the redirect. The app restores your draft so you can send it again.
+- If a Responses API tool requests OAuth consent, select **Authorize access** in the reply. Complete consent in the new tab, then return to the chat and resend your message. [Foundry tool OAuth consent](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/mcp-authentication#flow-using-oauth-identity-passthrough)
+
+## Inspect and troubleshoot requests
+
+For the selected agent, open **Debug** and enable **Record diagnostics**. The panel keeps the last 20 recorded send attempts and shows token refresh and consent steps, Foundry request IDs, HTTP status, timing, and protocol metadata. Use **Copy diagnostics** to copy one attempt as JSON.
+
+Expand **Tool activity** in a Responses API reply to inspect reported tool names, states, call IDs, and available counts. The display and diagnostic records omit tool arguments, raw tool results, and internal reasoning. Diagnostics also omit chat text and credentials. Chat history and diagnostics are held in memory for the browser session and clear on sign-out or server restart. [Foundry tool-call response items](https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/runtime-components#print-tool-calls-from-a-response)
+
+| Symptom | What to check |
+| --- | --- |
+| Entra `AADSTS7000218` | Check which platform owns the redirect URI. A **Web** redirect URI requires the client secret **Value**. [Microsoft troubleshooting guide](https://learn.microsoft.com/en-us/troubleshoot/entra/entra-id/app-integration/confidential-client-application-authentication-error-aadsts7000218) |
+| Foundry HTTP 401 or 403 | Check the endpoint's authorization scheme and the token's audience, tenant, client, principal, and delegated scope against the endpoint rules. [Token validation rules](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/configure-agent-endpoint-authorization#token-validation-rules) |
+| A2A `SendMessage` returns 403 | The app checks the v1.0 Agent Card with the same token. Compare the Agent Card status with the original request ID when investigating. [Verify the Agent Card](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/enable-agent-to-agent-endpoint#verify-the-agent-card) |
+
+## Azure deployment options
+
+**Container Image** defaults to the project’s public GitHub Container Registry image. To pin a build, specify a tag or digest. You can also use another public `linux/amd64` image.
+
+### Configure virtual network egress
+
+To route outbound traffic through a VNet, create a dedicated subnet in the same region as the Express environment and delegate it to `Microsoft.App/environments`. Enter its full resource ID in **Infrastructure Subnet Id** (`infrastructureSubnetId`) during deployment. Leave the field blank to use Azure-managed networking. [Express networking](https://learn.microsoft.com/en-us/azure/container-apps/express-overview#supported-features)
 
 ```sh
 az network vnet subnet show --resource-group <vnet-resource-group> \
   --vnet-name <vnet-name> --name <subnet-name> --query id -o tsv
 ```
 
-Set the subnet when creating the Express environment. For an existing deployment using Azure-managed networking, use a different **Container App Name** to create a new app and environment, then register the new `entraRedirectUri`. With VNet egress enabled, the web app still accepts public HTTPS traffic.
+Configure the subnet when creating the environment. To move an existing deployment from Azure-managed networking to VNet egress, deploy with a different **Container App Name** and register the new `entraRedirectUri`. The app still accepts public HTTPS traffic.
 
-### Agent registrations
+### Agent registrations on Azure
 
-Signed-in users in the configured tenant share and can edit the app's agent registrations. The Express deployment mounts an `EmptyDir` volume at `/data`, where the container writes `agents.registered.json`. Registrations survive a container restart within the same replica. A replacement replica, including one created by a new deployment, starts with an empty volume. Chat history and diagnostics are scoped to each browser session and clear when the process restarts.
+Signed-in users in the configured tenant share the same agent list and can add, edit, or remove registrations. Registrations survive container restarts within the same replica. If Azure replaces the replica, including during a deployment update, add the agents again.
 
-The project image runs the server as root so it can write to the mounted directory. On a host that supports persistent volumes, mount a writable directory at `/data`, or point `AGENT_REGISTRY_DIR` to the mount location. Azure Files mounts require standard Container Apps. [Container Apps storage mounts](https://learn.microsoft.com/en-us/azure/container-apps/storage-mounts).
+If you deploy on a host with persistent storage, mount a writable directory at `/data` or set `AGENT_REGISTRY_DIR` to the mount path. Azure Files mounts require standard Container Apps. [Container Apps storage mounts](https://learn.microsoft.com/en-us/azure/container-apps/storage-mounts)
 
-### Publish an image
+## Run locally (optional)
 
-Maintainers can run [**Publish container image**](.github/workflows/publish-image.yml) on `master` to build the [`Dockerfile`](Dockerfile) and publish `latest` and `sha-<commit>` tags to GitHub Container Registry. For the default image to work with the button, set the package visibility to **Public** after its first publish. To update an existing deployment, set its image to the new `sha-<commit>` tag. [GitHub package visibility](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).
-
-## Quick start
-
-Use [Node.js 26 LTS](https://nodejs.org/en/download) version 26.14.0 or later in the 26.x series. The development version is pinned in [`.nvmrc`](.nvmrc).
+Download or clone this repository, then run these commands from the project directory with Node.js 26.14.0, the version pinned in [`.nvmrc`](.nvmrc).
 
 ```sh
 npm ci
 npm run dev
 ```
 
-Open [http://localhost:4317](http://localhost:4317). The sidebar starts empty. You can add an agent before signing in, then follow the Entra setup below to send messages.
+Open [http://localhost:4317](http://localhost:4317). Follow the sign-in steps below, then [connect a Foundry agent](#connect-a-foundry-agent).
 
-To run the built application locally:
+### Set up Microsoft Entra ID
 
-```sh
-npm run build
-npm start
-```
+1. Create an app registration in Microsoft Entra ID. Copy its **Application (client) ID** and, for a single-tenant registration, its **Directory (tenant) ID**.
+2. Under **Authentication**, add `http://localhost:4317/auth/callback` as a redirect URI on one of these platforms. [Microsoft Entra redirect URI guidance](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url#localhost-exceptions)
 
-## Set up Microsoft Entra ID
-
-1. Register a client application in Microsoft Entra ID and copy its **Application (client) ID**. For a single-tenant registration, also copy its **Directory (tenant) ID** from the registration's **Overview** page.
-2. Under **Authentication**, register `http://localhost:4317/auth/callback` on one platform:
-
-   | Platform | Local configuration |
+   | Platform | Client secret |
    | --- | --- |
    | **Mobile and desktop applications** | Leave `ENTRA_CLIENT_SECRET` blank. |
    | **Web** | Set `ENTRA_CLIENT_SECRET` to the secret **Value** from **Certificates & secrets**. |
 
-3. Copy [`.env.example`](.env.example) to `.env.local`, set the client ID and tenant ID, and restart the server. Leave the tenant ID blank if you use a multitenant registration and want users to sign in from any Entra organization. The app uses the tenant from the validated ID token when requesting delegated tokens.
-4. Open the app and select **Sign in with Entra ID**. The signed-in account appears at the bottom of the sidebar.
+3. Copy [`.env.example`](.env.example) to `.env.local` in the project directory and fill in the registration values. For a multitenant registration that accepts users from any Entra organization, leave `ENTRA_TENANT_ID` blank. Keep `.env.local` private if it contains a client secret.
+4. Restart the server, open the app, and select **Sign in with Entra ID**. Your account appears at the bottom of the sidebar.
 
-```dotenv
-ENTRA_CLIENT_ID=<application-client-id>
-ENTRA_TENANT_ID=<directory-tenant-id>
-ENTRA_CLIENT_SECRET=
-```
+### Local configuration
 
-Both `npm run dev` and `npm start` read `.env` and `.env.local`. When the same setting appears in both, `.env.local` takes precedence. `npm run dev` also reads `.env.development` and `.env.development.local`, which take precedence over the other files; `npm start` ignores them, so keep settings you need in both modes in `.env.local`. Shell environment variables take precedence over all of these files. To use a different port, set the `PORT` environment variable before starting the server and use that port in your localhost redirect URI.
-
-Local runs save `agents.registered.json` in the working directory. Set `AGENT_REGISTRY_DIR` to use another existing writable directory.
-
-See [Microsoft Entra redirect URI guidance](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url#localhost-exceptions) and the [authorization code flow reference](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow).
-
-## Connect a Foundry agent
-
-1. Enable the `AgentBlueprint` authorization scheme and your chosen protocol on the agent's stable endpoint. For A2A, also configure incoming A2A and an Agent Card. The target endpoint must accept an Agent Blueprint delegated token for the operation you want to test. [Agent Blueprint setup](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/configure-agent-endpoint-authorization#configure-agent-blueprint-access-preview) · [Incoming A2A setup](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/enable-agent-to-agent-endpoint)
-2. Find the agent's `blueprint.client_id` and configure the chat application's delegated permission. The default scope is `api://<blueprint-client-id>/access_agent`. Use the fully qualified scope if the resource URI or permission name was customized. Arrange preauthorization or consent as required by your tenant. If the endpoint uses `allowed_clients` or `allowed_principals`, verify the chat application's client ID and the signed-in user's object ID against the relevant rules.
-3. Select **Add agent** and enter the protocol, endpoint URL, and delegated scope. The display name is optional. Use a separate registration for each protocol you want to test. **Edit** opens the registration for changes or deletion.
-
-Use the following URL prefix and append the suffix for your protocol.
-
-```text
-https://<account>.services.ai.azure.com/api/projects/<project>/agents/<agent>/endpoint/protocols/
-```
-
-| Protocol | Endpoint suffix |
+| Setting | Purpose |
 | --- | --- |
-| Responses API v1 | `openai/responses` or `openai/responses?api-version=v1` |
-| A2A v1.0 | `a2a` or the v1.0 Agent Card URL ending in `a2a/agentCard/v1.0` |
-
-If Entra requires additional consent, the app restores your draft after the redirect. Send the message again from the composer.
-
-### Supported behavior
-
-- Responses API replies appear as they are generated. Completed turns are saved to the conversation with their tool activity. Follow-ups carry `previous_response_id` and reuse a Hosted Agent's `agent_session_id` when available. For user-scoped Hosted Agent sessions, see [Microsoft Foundry session isolation](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/isolate-sessions-per-user).
-- When the Responses API requests OAuth consent for a tool, choose **Authorize access** in the reply. Complete consent in the new tab, then return to the chat and resend your message to continue from the consent response. [Foundry OAuth consent](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/mcp-authentication#flow-using-oauth-identity-passthrough)
-- A2A displays the full reply when JSON-RPC `SendMessage` returns. Requests include the `A2A-Version: 1.0` header, carry `contextId`, and include `taskId` when the agent requests follow-up input. If a Hosted Agent explicitly rejects continuation, the app retries without those IDs and switches that conversation to single-turn calls.
-- The app supports text chat and non-streaming responses. Azure RBAC-only endpoints and agents using the Microsoft Copilot harness are outside the app's scope. Tool requests and approvals can appear in the UI as metadata for inspection.
-- Agents are added explicitly through the sidebar. Registrations are saved in the ignored `agents.registered.json` file. **New chat** clears the app's conversation history and continuation IDs for the selected registration. Foundry handles retention for any data sent to its service.
-
-## Inspect and troubleshoot requests
-
-Open **Debug** and turn on **Record diagnostics** for the selected agent. The panel shows the last 20 recorded send attempts, including token refresh and consent, Foundry request IDs, HTTP status, timing, and protocol-specific metadata. **Copy diagnostics** copies a run as JSON. Diagnostics and chat history are kept in memory for the browser session and cleared on sign-out or server restart.
-
-When a Responses API reply includes tool-call items, expand **Tool activity** to see reported tool names, states, call IDs, and available counts. Tool arguments, raw tool results, and internal reasoning are excluded from the tool display and diagnostic records. The debug recorder also excludes chat text and credentials. [Foundry tool-call response items](https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/runtime-components#print-tool-calls-from-a-response)
-
-| Symptom | What to check |
-| --- | --- |
-| Entra `AADSTS7000218` | Check which platform owns the redirect URI. A Web redirect URI requires the client secret **Value**. [Microsoft's troubleshooting guide](https://learn.microsoft.com/en-us/troubleshoot/entra/entra-id/app-integration/confidential-client-application-authentication-error-aadsts7000218) |
-| Foundry HTTP 401 or 403 | Check the endpoint authorization scheme, the Blueprint scope, and the audience, tenant, client, principal, and scope rules enforced by the endpoint. [Token-validation rules](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/configure-agent-endpoint-authorization#token-validation-rules) |
-| A2A `SendMessage` returns 403 | The app checks the v1.0 Agent Card with the same token. Use the Card status and the original request ID to investigate. [Verify the Agent Card](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/enable-agent-to-agent-endpoint#verify-the-agent-card) |
-
-## Development and data handling
-
-The app uses React, React Router Framework Mode, and Vite. The built server uses the React Router adapter for Express. Browser UI, API routes, and the Entra callback share the same origin.
-
-See the [contribution guide](CONTRIBUTING.md) for local checks and pull requests.
-
-- `app/components/` contains the chat UI, registration dialog, and debug panel.
-- `app/routes/` handles page loading, API calls, and the Entra callback.
-- `app/.server/` handles Entra authentication, Foundry requests, sessions, diagnostics, and local registration storage.
-- `test/` contains Node.js tests with mocked Entra and Foundry services.
-
-```sh
-npm test
-npm run build
-```
-
-The server binds to loopback for local development. Keep `.env.local`, client secrets, and Agent registrations out of version control. The project tracks `.env.example` as a blank configuration template.
+| `ENTRA_CLIENT_ID` | Application (client) ID of the chat app registration. |
+| `ENTRA_TENANT_ID` | Directory (tenant) ID for single-tenant sign-in. |
+| `ENTRA_CLIENT_SECRET` | Secret value for a **Web** redirect URI. |
+| `AGENT_REGISTRY_DIR` | Existing writable directory for `agents.registered.json`. Defaults to the working directory. |
+| `PORT` | Shell environment variable for the local port. Defaults to `4317`. Use the same port in the redirect URI. |
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+[MIT](LICENSE)
