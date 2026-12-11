@@ -218,26 +218,31 @@ const approvalDetailLabels = {
 };
 
 function approvalDetails(raw, privateValues) {
-  if (typeof raw === 'string' && raw.length > 16_384) return;
   let args;
   try {
-    args = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    args = typeof raw === 'string' && raw.length <= 16_384 ? JSON.parse(raw) : raw;
   } catch {
-    return;
+    return { canApprove: false };
   }
-  if (!args || typeof args !== 'object' || Array.isArray(args)) return;
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return { canApprove: false };
 
   const details = [];
-  for (const [key, label] of Object.entries(approvalDetailLabels)) {
-    if (!Object.hasOwn(args, key)) continue;
+  const keys = Object.keys(args);
+  for (const key of keys) {
+    if (!Object.hasOwn(approvalDetailLabels, key)) continue;
     const value = args[key];
     const display = ['issue_number', 'pull_number'].includes(key) && Number.isSafeInteger(value) ? String(value) : value;
-    if (typeof display !== 'string' || !/^[A-Za-z0-9_/. -]{1,120}$/.test(display) ||
-        /[A-Za-z0-9_-]{24,}|(?:^|[/ ._-])(?:secret|token|password|passwd|bearer|authorization|credentials?|api[_ -]?key)(?:$|[/ ._-])/i.test(display) ||
+    const isPath = ['path', 'file_path', 'filePath'].includes(key);
+    if (typeof display !== 'string' || !display.trim() || display.length > (isPath ? 512 : 120) ||
+        !/^[\p{L}\p{M}\p{N}_./\\ -]+$/u.test(display) ||
+        (!isPath && /[A-Za-z0-9_-]{24,}/.test(display)) ||
+        /(?:^|[/\\ ._-])(?:secret|token|password|passwd|bearer|authorization|credentials?|api[_ -]?key)(?:$|[/\\ ._-])/i.test(display) ||
+        /(?:^|[/\\ ._-])(?:gh[pousr]_|github_pat_|sk[-_]|xox[baprs]-|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,})/.test(display) ||
         privateValues.some(secret => secret && display.includes(secret))) continue;
-    details.push({ label, value: display });
+    details.push({ label: approvalDetailLabels[key], value: display });
   }
-  return details.length ? details : undefined;
+  // Hidden arguments can change the action, so the user can only deny a partially visible call.
+  return { details, canApprove: details.length === keys.length };
 }
 
 export async function invokeAgent(agent, accessToken, input, thread, fetcher = fetch,
@@ -260,7 +265,8 @@ export async function invokeAgent(agent, accessToken, input, thread, fetcher = f
   }
   const approvals = [...approvalItems.values()].map(item => {
     const [{ name, serverLabel }] = collectResponseTools([item], privateValues);
-    return { requestId: item.id, name, serverLabel, details: approvalDetails(item.arguments, privateValues) };
+    const { details, canApprove } = approvalDetails(item.arguments, privateValues);
+    return { requestId: item.id, name, serverLabel, details, canApprove: Boolean(name && serverLabel && canApprove) };
   });
   const tools = collectResponseTools([...output,
     ...[...approvalItems.values()].filter(item => !output.includes(item)),

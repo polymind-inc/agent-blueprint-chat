@@ -352,13 +352,14 @@ test('Responses OAuth consent links survive streaming and allow a follow-up usin
 });
 
 test('Responses MCP approvals resume the pending response with one decision per call', async () => {
+  const firstPath = 'docs/ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-overview.md';
   const first = { type: 'mcp_approval_request', id: 'approval-1', name: 'lookup', server_label: 'sample-mcp',
-    arguments: JSON.stringify({ path: 'docs/first.md', authorization: 'raw-authorization', target: 'Bearer hidden-value',
-      contents: 'private-approval-arguments' }) };
+    arguments: JSON.stringify({ path: firstPath }) };
   const second = { ...first, id: 'approval-2',
-    arguments: { path: 'docs/second.md', repository: 'a'.repeat(26) } };
+    arguments: { path: 'docs/second.md', authorization: 'raw-authorization', target: 'Bearer hidden-value' } };
   const continuation = Promise.withResolvers();
   const started = Promise.withResolvers();
+  const finishDisconnected = Promise.withResolvers();
   let submissions = 0;
   let singleSubmissions = 0;
   let continuationFailure;
@@ -377,17 +378,29 @@ test('Responses MCP approvals resume the pending response with one decision per 
     }
     if (body.input.length === 1) {
       singleSubmissions++;
-      if (continuationFailure === 'network') throw new TypeError('Failed to fetch');
+      if (continuationFailure === 'network') throw new TypeError(`Failed to fetch (${options.headers.authorization})`);
+      if (continuationFailure === 'invalid JSON') return new Response('sensitive-malformed-payload');
       if (continuationFailure === 'failed') return stream([
         { type: 'response.failed', response: { id: 'failed', status: 'failed' } },
       ]);
-      if (continuationFailure === 'disconnected browser') return stream([
-        { type: 'response.output_text.delta', delta: 'Partial' },
-        { type: 'response.output_text.delta', delta: 'Recovered' },
-        { type: 'response.completed', response: { id: 'recovered', status: 'completed', output: [
-          { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Recovered' }] },
-        ] } },
+      const complete = { type: 'response.completed', response: { id: 'recovered', status: 'completed', output: [
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Recovered' }] },
+      ] } };
+      if (continuationFailure === 'stalled browser') return stream([
+        ...Array.from({ length: 24 }, () => ({ type: 'response.output_text.delta', delta: 'Partial' })), complete,
       ]);
+      if (continuationFailure === 'disconnected browser') {
+        const encoder = new TextEncoder();
+        const frame = event => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+        return new Response(new ReadableStream({
+          async start(controller) {
+            controller.enqueue(frame({ type: 'response.output_text.delta', delta: 'Partial' }));
+            await finishDisconnected.promise;
+            controller.enqueue(frame(complete));
+            controller.close();
+          },
+        }), { headers: { 'content-type': eventStreamType } });
+      }
       return stream([{ type: 'response.output_text.delta', delta: 'Partial' }]);
     }
     assert.deepEqual(body, {
@@ -407,7 +420,8 @@ test('Responses MCP approvals resume the pending response with one decision per 
       ] } },
     ]);
   });
-  const browser = start(mock.fetcher, undefined, entra.clientId);
+  const logger = recordingLogger();
+  const browser = start(mock.fetcher, undefined, entra.clientId, undefined, undefined, logger);
   const request = browser();
   await request('/api/state');
   const agent = await addAgent(request, responsesRegistration('approval-agent'));
@@ -424,14 +438,14 @@ test('Responses MCP approvals resume the pending response with one decision per 
   const initial = await request('/api/chat', chatInput, origin, eventStreamType);
   const [{ result }] = await readEvents(initial.response);
   assert.equal(result.debugRuns[0].outcome, 'awaiting-approval');
-  const firstRequest = { name: 'lookup', serverLabel: 'sample-mcp', details: [{ label: 'Path', value: 'docs/first.md' }] };
+  const firstRequest = { name: 'lookup', serverLabel: 'sample-mcp', details: [{ label: 'Path', value: firstPath }], canApprove: true };
   assert.equal(result.approval.status, 'pending');
   assert.deepEqual(result.approval.requests, [
     firstRequest,
-    { name: 'lookup', serverLabel: 'sample-mcp', details: [{ label: 'Path', value: 'docs/second.md' }] },
+    { name: 'lookup', serverLabel: 'sample-mcp', details: [{ label: 'Path', value: 'docs/second.md' }], canApprove: false },
   ]);
-  assert.doesNotMatch(JSON.stringify(result), /private-approval-arguments|raw-authorization|hidden-value|a{26}/);
-  assert.doesNotMatch(JSON.stringify({ messages: result.messages, debugRuns: result.debugRuns }), /docs\/(first|second)\.md/);
+  assert.doesNotMatch(JSON.stringify(result), /raw-authorization|hidden-value/);
+  assert.doesNotMatch(JSON.stringify({ messages: result.messages, debugRuns: result.debugRuns }), /docs\//);
   assert.deepEqual(await getApproval(), result.approval);
 
   const decision = { agentId, approvalId: result.approval.id, decisions: [true, false] };
@@ -442,6 +456,8 @@ test('Responses MCP approvals resume the pending response with one decision per 
   assert.equal((await request('/api/chat', chatInput)).response.status, 409);
   assert.equal((await request('/api/approval', { ...decision, decisions: [true] })).response.status, 400);
   assert.equal((await request('/api/approval', { ...decision, decisions: [true, 'false'] })).response.status, 400);
+  assert.equal((await request('/api/approval', { ...decision, decisions: [true, true] })).response.status, 400);
+  assert.equal(submissions, 0);
 
   const failed = await request('/api/approval', decision, origin, eventStreamType);
   assert.equal((await readEvents(failed.response)).at(-1).status, 429);
@@ -465,7 +481,7 @@ test('Responses MCP approvals resume the pending response with one decision per 
   assert.equal((await request('/api/approval', decision)).response.status, 409);
   assert.equal(submissions, 2);
 
-  for (const failure of ['interrupted', 'failed', 'network']) {
+  for (const failure of ['interrupted', 'failed', 'network', 'invalid JSON']) {
     continuationFailure = failure;
     const pendingAgain = await request('/api/chat', chatInput);
     assert.deepEqual(pendingAgain.data.approval.requests, [firstRequest]);
@@ -479,6 +495,22 @@ test('Responses MCP approvals resume the pending response with one decision per 
     assert.equal(await getApproval(), null);
     assert.equal((await request('/api/approval', nextDecision)).response.status, 409);
   }
+  assert.equal(logger.entries.error.length, 2);
+  assert.match(logger.entries.error[0], /Caused by: TypeError: Failed to fetch \(Bearer \[redacted\]\)/);
+  assert.match(logger.entries.error[1], /Caused by: SyntaxError: The response was not valid JSON/);
+  assert.doesNotMatch(JSON.stringify(logger.entries), /token-api:|sensitive-malformed-payload|Use both tools|docs\//);
+
+  continuationFailure = 'stalled browser';
+  const stalled = (await request('/api/chat', chatInput)).data.approval;
+  const stalledDecision = { ...decision, approvalId: stalled.id, decisions: [true] };
+  const stalledAttempt = await request('/api/approval', stalledDecision, origin, eventStreamType);
+  // Leave the downstream stream unread while Foundry sends more deltas than the preview queue holds.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await getApproval(), null);
+  const buffered = await readEvents(stalledAttempt.response);
+  assert.equal(buffered.length, 9);
+  assert.equal(buffered.at(-1).result.messages.at(-1).text, 'Recovered');
+
   continuationFailure = 'disconnected browser';
   const disconnected = (await request('/api/chat', chatInput)).data.approval;
   const attempt = await request('/api/approval', {
@@ -488,11 +520,48 @@ test('Responses MCP approvals resume the pending response with one decision per 
   assert.equal(JSON.parse((await reader.next()).value).delta, 'Partial');
   assert.equal((await getApproval()).status, 'submitting');
   await reader.return();
+  finishDisconnected.resolve();
   await new Promise(resolve => setImmediate(resolve));
   const recovered = (await request('/api/state')).data.agents.find(item => item.id === agentId);
   assert.equal(recovered.approval, null);
   assert.equal(recovered.messages.at(-1).text, 'Recovered');
-  assert.equal(singleSubmissions, 4);
+  assert.equal(singleSubmissions, 6);
+});
+
+test('MCP write calls with hidden content can only be denied', async () => {
+  const path = 'docs/shared.md';
+  const writes = ['private first draft', 'private second draft'].map((contents, index) => ({
+    type: 'mcp_approval_request', id: `write-${index}`, name: 'write_file', server_label: 'files',
+    arguments: JSON.stringify({ path, contents }),
+  }));
+  const submissions = [];
+  const mock = mockEntra((_url, options) => {
+    const { input } = JSON.parse(options.body);
+    if (!Array.isArray(input)) return Response.json({ id: 'write-request', status: 'completed', output: writes });
+    submissions.push(input);
+    return Response.json({ id: 'write-decision', status: 'completed', output: [] });
+  });
+  const request = start(mock.fetcher, undefined, entra.clientId)();
+  await request('/api/state');
+  const { id: agentId } = await addAgent(request, responsesRegistration('file-agent'));
+  await signIn(request, mock, agentId);
+  await request('/api/debug', { agentId, enabled: true });
+  const { data } = await request('/api/chat', { agentId, message: 'Use the file tool' });
+  assert.deepEqual(data.approval.requests, writes.map(() => ({
+    name: 'write_file', serverLabel: 'files', details: [{ label: 'Path', value: path }], canApprove: false,
+  })));
+  assert.doesNotMatch(JSON.stringify(data), /private (first|second) draft/);
+  assert.doesNotMatch(JSON.stringify(data.debugRuns), /docs\/shared/);
+
+  const decision = { agentId, approvalId: data.approval.id, decisions: [false, true] };
+  const denied = await request('/api/approval', decision);
+  assert.equal(denied.response.status, 400);
+  assert.deepEqual(submissions, []);
+  const resolved = await request('/api/approval', { ...decision, decisions: [false, false] });
+  assert.equal(resolved.response.status, 200);
+  assert.deepEqual(submissions, [writes.map(({ id }) => ({
+    type: 'mcp_approval_response', approval_request_id: id, approve: false,
+  }))]);
 });
 
 test('HTTPS hosting keeps shared agent registrations behind tenant sign-in', async () => {

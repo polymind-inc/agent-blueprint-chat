@@ -22,7 +22,7 @@ function approvalState(thread) {
   if (!approval) return null;
   return {
     id: approval.id, status: approval.status,
-    requests: approval.requests.map(({ name, serverLabel, details }) => ({ name, serverLabel, details })),
+    requests: approval.requests.map(({ name, serverLabel, details, canApprove }) => ({ name, serverLabel, details, canApprove })),
   };
 }
 
@@ -48,27 +48,41 @@ async function waitFor(promise, signal) {
   }
 }
 
-function streamChat(request, headers, run) {
+function streamChat(request, headers, run, deciding) {
   const encoder = new TextEncoder();
   const disconnect = new AbortController();
   const signal = AbortSignal.any([request.signal, disconnect.signal]);
   let demand = Promise.withResolvers();
   async function produce(controller) {
+    let previewDropped = false;
+    const enqueue = event => controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
     const send = async (event, writeSignal = signal) => {
       await waitFor(demand.promise, writeSignal);
       writeSignal.throwIfAborted();
       demand = Promise.withResolvers();
-      controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+      enqueue(event);
     };
     try {
       const response = await run(async (delta, output, content, upstreamSignal) => {
+        const event = { type: 'text', delta, output, content };
+        if (deciding) {
+          // Keep reading Foundry even if the browser stalls. The final result contains the full reply.
+          if (signal.aborted || previewDropped) return;
+          previewDropped = controller.desiredSize <= 0 || delta.length > 8192;
+          if (!previewDropped) enqueue(event);
+          return;
+        }
         try {
-          await send({ type: 'text', delta, output, content }, AbortSignal.any([signal, upstreamSignal]));
+          await send(event, AbortSignal.any([signal, upstreamSignal]));
         } catch (error) {
           if (!signal.aborted) throw error;
         }
       }, signal);
-      if (!signal.aborted) await send({ type: 'result', status: response.status, result: await response.json() });
+      if (!signal.aborted) {
+        const event = { type: 'result', status: response.status, result: await response.json() };
+        if (!deciding) await send(event);
+        else if (!signal.aborted) enqueue(event);
+      }
     } catch (error) {
       if (!signal.aborted) {
         controller.error(error);
@@ -82,7 +96,7 @@ function streamChat(request, headers, run) {
     start(controller) { void produce(controller); },
     pull() { demand.resolve(); },
     cancel() { disconnect.abort(); },
-  }, { highWaterMark: 0 });
+  }, { highWaterMark: deciding ? 8 : 0 });
   const streamHeaders = new Headers(headers);
   streamHeaders.set('Content-Type', `${eventStreamType}; charset=utf-8`);
   streamHeaders.set('Cache-Control', 'no-store, no-transform');
@@ -386,6 +400,9 @@ export function createChatService({
           decisions.some(decision => typeof decision !== 'boolean')) {
         throw new RequestError(400, 'Approve or deny each requested tool call.');
       }
+      if (requests.some(({ canApprove }, index) => decisions[index] && !canApprove)) {
+        throw new RequestError(400, 'Deny tool calls whose full details are unavailable.');
+      }
       input = requests.map(({ requestId }, index) => ({
         type: 'mcp_approval_response', approval_request_id: requestId, approve: decisions[index],
       }));
@@ -443,9 +460,12 @@ export function createChatService({
         const rejected = error instanceof RequestError && [401, 403, 429].includes(error.status);
         if (approvalDispatched && !rejected) {
           approval.status = 'uncertain';
-          error = new RequestError(502, 'Could not confirm the tool decisions. The tools may already have run.', error?.requestId);
+          const cause = error instanceof RequestError ? error.cause : error;
+          error = new RequestError(502, 'Could not confirm the tool decisions. The tools may already have run.',
+            error?.requestId, { cause });
         }
         if (!signal?.aborted) return errorResponse(error, headers, diagnostics, privateValues);
+        if (approvalDispatched && error.cause) logServerError(logger, appName, error, privateValues);
       } finally {
         if (deciding && approval.status === 'submitting') approval.status = 'pending';
         thread.busy = false;
@@ -453,7 +473,7 @@ export function createChatService({
     }
     if (agent.protocol === 'responses' && req.headers.get('accept') === eventStreamType) {
       if (!deciding) thread.draft = input;
-      return streamChat(req, headers, run);
+      return streamChat(req, headers, run, deciding);
     }
     return run();
   }

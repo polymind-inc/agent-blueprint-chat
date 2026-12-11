@@ -112,7 +112,7 @@ test('server-rendered chat displays one undecided choice per pending approval', 
   ]);
   const messages = [{ role: 'user', text: 'Use both tools' }, { role: 'assistant', text: '' }];
   const requests = ['docs/one.md', 'docs/two.md'].map(path => ({
-    name: 'lookup', serverLabel: 'sample-mcp', details: [{ label: 'Path', value: path }],
+    name: 'lookup', serverLabel: 'sample-mcp', details: [{ label: 'Path', value: path }], canApprove: true,
   }));
   const agent = { approval: { id: 'pending', status: 'pending', requests } };
   const html = renderToString(createElement(Conversation, { agent, messages }));
@@ -124,6 +124,10 @@ test('server-rendered chat displays one undecided choice per pending approval', 
   assert.equal(html.match(/type="radio"/g)?.length, 4);
   assert.doesNotMatch(html, /checked=/);
   assert.match(html, /<button[^>]*disabled=""[^>]*>Submit decisions<\/button>/);
+  requests[1].canApprove = false;
+  const restricted = renderToString(createElement(Conversation, { agent, messages }));
+  assert.match(restricted, /Only Deny is available/);
+  assert.match(restricted, /<input[^>]*disabled=""[^>]*type="radio"|<input[^>]*type="radio"[^>]*disabled=""/);
   agent.approval.status = 'submitting';
   const submitting = renderToString(createElement(Conversation, { agent, messages, reconcilingApproval: true }));
   assert.equal(submitting.match(/<fieldset disabled=""/g)?.length, 2);
