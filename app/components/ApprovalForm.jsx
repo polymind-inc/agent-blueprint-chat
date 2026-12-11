@@ -10,9 +10,18 @@ export function ApprovalForm({ requests, busy, onSubmit }) {
       if (!busy && decisions.every(decision => decision !== undefined)) onSubmit(decisions);
     }}>
       <p><strong>Tool approval required</strong></p>
-      {requests.map(({ name, serverLabel }, index) => (
+      {requests.map(({ name, serverLabel, details }, index) => (
         <fieldset key={index} disabled={busy}>
-          <legend>{name ?? 'MCP tool'}{serverLabel && <> · {serverLabel}</>}</legend>
+          <legend>{requests.length > 1 && `Call ${index + 1} · `}{name ?? 'MCP tool'}
+            {serverLabel && <> · {serverLabel}</>}
+          </legend>
+          {details?.length > 0 && (
+            <dl className="approval-details">
+              {details.map(({ label, value }, detailIndex) => (
+                <div key={detailIndex}><dt>{label}</dt><dd>{value}</dd></div>
+              ))}
+            </dl>
+          )}
           <label>
             <input type="radio" name={`approval-${index}`} required checked={choices[index] === true}
               onChange={() => setChoices(previous => ({ ...previous, [index]: true }))} /> Approve

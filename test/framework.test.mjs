@@ -111,13 +111,26 @@ test('server-rendered chat displays one undecided choice per pending approval', 
     vite.ssrLoadModule('/app/components/Conversation.jsx'), import('react'), import('react-dom/server'),
   ]);
   const messages = [{ role: 'user', text: 'Use both tools' }, { role: 'assistant', text: '' }];
-  const agent = { approval: { id: 'pending', requests: [{ name: 'lookup', serverLabel: 'sample-mcp' }, { name: 'summarize' }] } };
+  const requests = ['docs/one.md', 'docs/two.md'].map(path => ({
+    name: 'lookup', serverLabel: 'sample-mcp', details: [{ label: 'Path', value: path }],
+  }));
+  const agent = { approval: { id: 'pending', status: 'pending', requests } };
   const html = renderToString(createElement(Conversation, { agent, messages }));
   assert.match(html, /Tool approval required/);
-  assert.match(html, /<legend>lookup.*sample-mcp<\/legend>/);
-  assert.match(html, /<legend>summarize<\/legend>/);
+  assert.match(html, /<legend>Call 1 .*lookup.*sample-mcp<\/legend>/);
+  assert.match(html, /<legend>Call 2 .*lookup.*sample-mcp<\/legend>/);
+  assert.match(html, /<dt>Path<\/dt><dd>docs\/one\.md<\/dd>/);
+  assert.match(html, /<dt>Path<\/dt><dd>docs\/two\.md<\/dd>/);
   assert.equal(html.match(/type="radio"/g)?.length, 4);
   assert.doesNotMatch(html, /checked=/);
   assert.match(html, /<button[^>]*disabled=""[^>]*>Submit decisions<\/button>/);
+  agent.approval.status = 'submitting';
+  const submitting = renderToString(createElement(Conversation, { agent, messages, reconcilingApproval: true }));
+  assert.equal(submitting.match(/<fieldset disabled=""/g)?.length, 2);
+  assert.match(submitting, /The agent is responding/);
+  agent.approval.status = 'uncertain';
+  const uncertain = renderToString(createElement(Conversation, { agent, messages }));
+  assert.match(uncertain, /The tools may already have run/);
+  assert.doesNotMatch(uncertain, /type="radio"/);
   assert.doesNotMatch(renderToString(createElement(Conversation, { messages })), /Tool approval required/);
 });

@@ -3,7 +3,7 @@ import { AgentReply } from './AgentReply.jsx';
 import { ApprovalForm } from './ApprovalForm.jsx';
 import { ToolCallList } from './ToolCallList.jsx';
 
-export function Conversation({ agent, messages, pending, partialReply, signInAvailable, busy, onApproval, onAdd, onSignIn }) {
+export function Conversation({ agent, messages, pending, partialReply, signInAvailable, busy, reconcilingApproval, onApproval, onAdd, onSignIn }) {
   const container = useRef(null);
   const followingBottom = useRef(true);
   const showAdd = !agent && onAdd;
@@ -73,13 +73,18 @@ export function Conversation({ agent, messages, pending, partialReply, signInAva
                   </details>
                 )}
                 {role === 'assistant' && index === messages.length - 1 && approval && (
-                  <ApprovalForm key={approval.id} requests={approval.requests} busy={busy} onSubmit={onApproval} />
+                  approval.status === 'uncertain'
+                    ? <p className="reply-approval" role="status">
+                        Could not confirm the tool decisions. The tools may already have run.
+                      </p>
+                    : <ApprovalForm key={approval.id} requests={approval.requests}
+                        busy={busy || approval.status === 'submitting'} onSubmit={onApproval} />
                 )}
               </div>
             </article>
           ))}
         </div>
-        {pending && <p className="pending" role="status">The agent is responding…</p>}
+        {(pending || reconcilingApproval) && <p className="pending" role="status">The agent is responding…</p>}
       </div>
     </div>
   );

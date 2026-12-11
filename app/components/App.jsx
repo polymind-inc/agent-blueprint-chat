@@ -19,6 +19,7 @@ export function App({ initialState, initialSearch }) {
   const [selected, setSelected] = useState(initialAgent?.id ?? null);
   const [draft, setDraft] = useState(initialAgent?.draft ?? '');
   const [pending, setPending] = useState(null);
+  const [approvalSync, setApprovalSync] = useState(null);
   const [partialReply, setPartialReply] = useState('');
   const [error, setError] = useState(() => authError(initialParams));
   const [busy, setBusy] = useState(false);
@@ -29,7 +30,8 @@ export function App({ initialState, initialSearch }) {
   const focusComposer = useRef(false);
   const drafts = useRef(new Map());
   const agent = state.agents.find(item => item.id === selected);
-  const canInteract = Boolean(agent?.connected) && !busy;
+  const reconcilingApproval = Boolean(agent && (approvalSync === agent.id || agent.approval?.status === 'submitting'));
+  const canInteract = Boolean(agent?.connected) && !busy && !reconcilingApproval;
   const canSend = canInteract && !agent.approval;
   const messages = agent?.messages ?? noMessages;
   const home = !messages.length && !pending;
@@ -48,6 +50,28 @@ export function App({ initialState, initialSearch }) {
       setSearchParams(selected ? { agent: selected } : {}, { replace: true, preventScrollReset: true });
     }
   }, [searchParams, selected, setSearchParams]);
+
+  useEffect(() => {
+    if (!reconcilingApproval || busy) return;
+    let active = true;
+    let timer;
+    async function refresh() {
+      const current = await requestApi('state').catch(() => null);
+      if (!active) return;
+      if (current) {
+        setState(current);
+        setApprovalSync(null);
+      }
+      if (!current || current.agents.find(item => item.id === selected)?.approval?.status === 'submitting') {
+        timer = setTimeout(refresh, 1000);
+      }
+    }
+    timer = setTimeout(refresh, 1000);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [reconcilingApproval, busy, selected]);
 
   useLayoutEffect(() => {
     if (canSend && focusComposer.current) {
@@ -178,11 +202,19 @@ export function App({ initialState, initialSearch }) {
     } catch (failure) {
       if (submittedDraft !== undefined) setDraft(submittedDraft);
       if (failure.debugRuns) updateAgent(agent.id, { debugRuns: failure.debugRuns });
-      if (failure.status === 401 || failure.status === 409) {
+      const deciding = operation === 'approval';
+      if (deciding || failure.status === 401 || failure.status === 409) {
         const current = await requestApi('state').catch(() => null);
         if (current) {
           setState(current);
-          if (!current.agents.some(item => item.id === selected)) select(current.agents[0]);
+          const refreshedAgent = current.agents.find(item => item.id === selected);
+          if (!refreshedAgent) select(current.agents[0]);
+          const approval = refreshedAgent?.approval;
+          if (deciding && current.account && refreshedAgent &&
+              (approval?.status !== 'pending' || approval.id !== payload.approvalId)) return;
+        } else if (deciding) {
+          setApprovalSync(agent.id);
+          return;
         }
       }
       setError(failure.message);
@@ -220,8 +252,12 @@ export function App({ initialState, initialSearch }) {
           </div>}
         </header>
         <Conversation agent={agent} messages={messages} pending={pending} partialReply={partialReply}
-          onApproval={decisions => runTurn('approval', { approvalId: agent.approval.id, decisions })}
-          signInAvailable={state.signInAvailable} busy={busy}
+          onApproval={decisions => {
+            if (canInteract && agent.approval?.status === 'pending') {
+              runTurn('approval', { approvalId: agent.approval.id, decisions });
+            }
+          }}
+          signInAvailable={state.signInAvailable} busy={busy || reconcilingApproval} reconcilingApproval={reconcilingApproval}
           onAdd={state.registrationLocked ? undefined : add} onSignIn={handleAccount} />
         <footer className="composer-area">
           <div className="content">
@@ -231,7 +267,8 @@ export function App({ initialState, initialSearch }) {
               <textarea id="message" ref={messageInput} rows={2} maxLength={4000} placeholder="Type a message" required disabled={!canSend}
                 value={draft} onChange={event => setDraft(event.target.value)} onKeyDown={handleComposerKey} />
               <div className="composer-actions">
-                <p className="hint">{agent.approval ? 'Resolve the tool approval to continue.' : 'Enter to send · Shift + Enter for a new line'}</p>
+                <p className="hint">{agent.approval?.status === 'uncertain' ? 'Start a new chat to continue.'
+                  : agent.approval ? 'Resolve the tool approval to continue.' : 'Enter to send · Shift + Enter for a new line'}</p>
                 <button type="submit" id="send" className="primary" aria-label="Send" disabled={!canSend || !draft.trim()}>
                   <span aria-hidden="true">↑</span>
                 </button>

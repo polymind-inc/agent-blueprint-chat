@@ -20,7 +20,10 @@ const sessionCookie = req => sessionCookiePattern.exec(req.headers.get('cookie')
 function approvalState(thread) {
   const approval = thread?.approval;
   if (!approval) return null;
-  return { id: approval.id, requests: approval.requests.map(({ name, serverLabel }) => ({ name, serverLabel })) };
+  return {
+    id: approval.id, status: approval.status,
+    requests: approval.requests.map(({ name, serverLabel, details }) => ({ name, serverLabel, details })),
+  };
 }
 
 function agentState({ id, name, protocol, endpointUrl, scope }, thread, signedIn) {
@@ -368,13 +371,17 @@ export function createChatService({
       throw new RequestError(401, `Sign in to ${appName}.`);
     }
     const deciding = operation === 'approval';
+    const approval = thread.approval;
     let input;
     if (deciding) {
       const { approvalId, decisions } = payload;
-      if (agent.protocol !== 'responses' || !thread.approval || thread.approval.id !== approvalId) {
+      if (agent.protocol !== 'responses' || !approval || approval.id !== approvalId) {
         throw new RequestError(409, 'This approval request is no longer pending.');
       }
-      const { requests } = thread.approval;
+      if (approval.status !== 'pending') {
+        throw new RequestError(409, 'These tool decisions have already been submitted.');
+      }
+      const { requests } = approval;
       if (!Array.isArray(decisions) || decisions.length !== requests.length ||
           decisions.some(decision => typeof decision !== 'boolean')) {
         throw new RequestError(400, 'Approve or deny each requested tool call.');
@@ -389,10 +396,12 @@ export function createChatService({
     }
     session.threads.set(agentId, thread);
     thread.busy = true;
+    if (deciding) approval.status = 'submitting';
     const privateValues = [clientSecret, cookie, session.refreshToken];
     const debug = startDebugRun(thread, agent.protocol, privateValues);
     const diagnostics = debug ? thread.debugRuns : undefined;
     async function run(onText, signal) {
+      let approvalDispatched = false;
       try {
         const accessToken = await acquireAgentToken(session, agent, thread, debug, signal);
         signal?.throwIfAborted();
@@ -405,6 +414,7 @@ export function createChatService({
         }
         privateValues.push(accessToken, session.refreshToken);
         // Finish an already submitted decision even if the browser closes the stream.
+        approvalDispatched = deciding;
         const result = await invokeAgent(agent, accessToken, input, thread, fetcher,
           { debug, privateValues, onText, signal: deciding ? undefined : signal });
         if (!deciding) signal?.throwIfAborted();
@@ -413,7 +423,7 @@ export function createChatService({
         thread.contextId = result.contextId;
         thread.taskId = result.taskId;
         thread.singleTurn = result.singleTurn;
-        thread.approval = result.approvals?.length ? { id: randomId(), requests: result.approvals } : undefined;
+        thread.approval = result.approvals?.length ? { id: randomId(), status: 'pending', requests: result.approvals } : undefined;
         delete thread.draft;
         if (!deciding) thread.messages.push({ role: 'user', text: input });
         thread.messages.push({
@@ -429,8 +439,15 @@ export function createChatService({
         }
         const timedOut = error?.name === 'TimeoutError' || error?.cause?.name === 'TimeoutError';
         debug?.finish(timedOut ? 'timeout' : 'failed');
+        // An upstream failure can arrive after a tool has run. Only retry a known admission rejection.
+        const rejected = error instanceof RequestError && [401, 403, 429].includes(error.status);
+        if (approvalDispatched && !rejected) {
+          approval.status = 'uncertain';
+          error = new RequestError(502, 'Could not confirm the tool decisions. The tools may already have run.', error?.requestId);
+        }
         if (!signal?.aborted) return errorResponse(error, headers, diagnostics, privateValues);
       } finally {
+        if (deciding && approval.status === 'submitting') approval.status = 'pending';
         thread.busy = false;
       }
     }

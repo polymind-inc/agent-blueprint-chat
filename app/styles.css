@@ -199,6 +199,10 @@ main {
 .reply-approval legend { overflow-wrap: anywhere; }
 .reply-approval label { display: inline-flex; align-items: center; gap: 4px; margin-inline-end: 16px; }
 .reply-approval button { justify-self: start; }
+.approval-details { margin: 0 0 8px; overflow-wrap: anywhere; }
+.approval-details div { display: flex; flex-wrap: wrap; gap: 0 8px; }
+.approval-details dt { font-weight: 650; }
+.approval-details dd { margin: 0; }
 .reply-tools { margin-top: 9px; padding-top: 7px; border-top: 1px solid var(--border); color: #414666; font-size: 12px; overflow-wrap: anywhere; }
 .reply-tools summary { width: fit-content; cursor: pointer; font-weight: 650; }
 .reply-tools .tool-calls { gap: 8px; padding-inline-start: 0; list-style: none; }
