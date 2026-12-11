@@ -4,7 +4,7 @@ import { eventStreamType } from '../event-stream.js';
 import { appName } from '../name.js';
 import { startDebugRun } from './debug.js';
 import { createEntraClient, normalizeClientId, normalizeTenantId } from './entra.js';
-import { invokeAgent, normalizeAgent } from './foundry.js';
+import { ApprovalRejection, invokeAgent, normalizeAgent } from './foundry.js';
 import { logServerError, privateHeaders, readJson, RequestError } from './http.js';
 import { loadAgentRegistry } from './registry.js';
 
@@ -21,7 +21,7 @@ function approvalState(thread) {
   const approval = thread?.approval;
   if (!approval) return null;
   return {
-    id: approval.id, status: approval.status,
+    id: approval.id, status: approval.status, failure: approval.failure,
     requests: approval.requests.map(({ name, serverLabel }) => ({ name, serverLabel })),
   };
 }
@@ -410,7 +410,10 @@ export function createChatService({
     }
     session.threads.set(agentId, thread);
     thread.busy = true;
-    if (deciding) approval.status = 'submitting';
+    if (deciding) {
+      approval.status = 'submitting';
+      delete approval.failure;
+    }
     const privateValues = [clientSecret, cookie, session.refreshToken];
     const debug = startDebugRun(thread, agent.protocol, privateValues);
     const diagnostics = debug ? thread.debugRuns : undefined;
@@ -454,12 +457,23 @@ export function createChatService({
         const timedOut = error?.name === 'TimeoutError' || error?.cause?.name === 'TimeoutError';
         debug?.finish(timedOut ? 'timeout' : 'failed');
         // An upstream failure can arrive after a tool has run. Only retry a known admission rejection.
-        const rejected = error instanceof RequestError && [401, 403, 429].includes(error.status);
+        const rejected = error instanceof ApprovalRejection ||
+          (error instanceof RequestError && [401, 403, 429].includes(error.status));
         if (approvalDispatched && !rejected) {
           approval.status = 'uncertain';
           const cause = error instanceof RequestError ? error.cause : error;
-          error = new RequestError(502, 'Could not confirm the tool decisions. The tools may already have run.',
+          const upstreamStatus = error instanceof RequestError && [400, 404].includes(error.status)
+            ? ` Foundry returned HTTP ${error.status}.` : '';
+          error = new RequestError(502, `Could not confirm the tool decisions. The tools may already have run.${upstreamStatus}`,
             error?.requestId, { cause });
+        }
+        if (deciding) {
+          if (approval.status === 'uncertain') approval.failure = error.message;
+          else if (rejected) approval.failure = `${error.message} The decisions were not applied. Submit them again to retry.`;
+          else if (signal?.aborted) approval.failure = 'The decisions were not submitted. Submit them again to retry.';
+          const requestId = error?.requestId;
+          if (approval.failure && typeof requestId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(requestId) &&
+              !privateValues.some(secret => secret && requestId.includes(secret))) approval.failure += ` (${requestId})`;
         }
         if (!signal?.aborted) return errorResponse(error, headers, diagnostics, privateValues);
         if (approvalDispatched && error.cause) logServerError(logger, appName, error, privateValues);

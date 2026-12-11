@@ -211,7 +211,7 @@ export function App({ initialState, initialSearch }) {
           if (!refreshedAgent) select(current.agents[0]);
           const approval = refreshedAgent?.approval;
           if (deciding && current.account && refreshedAgent &&
-              (approval?.status !== 'pending' || approval.id !== payload.approvalId)) return;
+              (approval?.status !== 'pending' || approval.id !== payload.approvalId || approval.failure)) return;
         } else if (deciding) {
           setApprovalSync(agent.id);
           return;

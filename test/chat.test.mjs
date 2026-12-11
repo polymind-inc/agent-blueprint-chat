@@ -360,6 +360,8 @@ test('Responses MCP approvals resume the pending response with one decision per 
   const continuation = Promise.withResolvers();
   const started = Promise.withResolvers();
   const finishDisconnected = Promise.withResolvers();
+  const rejectingStarted = Promise.withResolvers();
+  const finishRejecting = Promise.withResolvers();
   let submissions = 0;
   let singleSubmissions = 0;
   let continuationFailure;
@@ -379,6 +381,11 @@ test('Responses MCP approvals resume the pending response with one decision per 
     }
     if (body.input.length === 1) {
       singleSubmissions++;
+      if (continuationFailure === 'rejected after disconnect') {
+        rejectingStarted.resolve();
+        await finishRejecting.promise;
+        return new Response(null, { status: 429, headers: { 'x-ms-request-id': 'rejected-approval' } });
+      }
       if (continuationFailure === 'network') throw new TypeError(`Failed to fetch (${options.headers.authorization})`);
       if (continuationFailure === 'invalid JSON') return new Response('sensitive-malformed-payload');
       if (continuationFailure === 'failed') return stream([
@@ -457,12 +464,17 @@ test('Responses MCP approvals resume the pending response with one decision per 
 
   const failed = await request('/api/approval', decision, origin, eventStreamType);
   assert.equal((await readEvents(failed.response)).at(-1).status, 429);
-  assert.deepEqual(await getApproval(), result.approval);
+  const pendingAfterRejection = await getApproval();
+  assert.equal(pendingAfterRejection.id, result.approval.id);
+  assert.equal(pendingAfterRejection.status, 'pending');
+  assert.match(pendingAfterRejection.failure, /rate limit.*decisions were not applied/i);
 
   const resumed = await request('/api/approval', decision, origin, eventStreamType);
   await started.promise;
   try {
-    assert.equal((await getApproval()).status, 'submitting');
+    const submitting = await getApproval();
+    assert.equal(submitting.status, 'submitting');
+    assert.equal(submitting.failure, undefined);
     assert.equal((await request('/api/approval', decision)).response.status, 409);
   } finally {
     continuation.resolve();
@@ -521,7 +533,21 @@ test('Responses MCP approvals resume the pending response with one decision per 
   const recovered = (await request('/api/state')).data.agents.find(item => item.id === agentId);
   assert.equal(recovered.approval, null);
   assert.equal(recovered.messages.at(-1).text, 'Recovered');
-  assert.equal(singleSubmissions, 6);
+  continuationFailure = 'rejected after disconnect';
+  const retry = (await request('/api/chat', chatInput)).data.approval;
+  const rejectedAttempt = await request('/api/approval', {
+    ...decision, approvalId: retry.id, decisions: [true],
+  }, origin, eventStreamType);
+  await rejectingStarted.promise;
+  assert.equal((await getApproval()).status, 'submitting');
+  await rejectedAttempt.response.body.cancel();
+  finishRejecting.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  const restored = await getApproval();
+  assert.equal(restored.id, retry.id);
+  assert.equal(restored.status, 'pending');
+  assert.match(restored.failure, /decisions were not applied.*again to retry.*rejected-approval/i);
+  assert.equal(singleSubmissions, 7);
 });
 
 test('MCP decisions work for arbitrary tool arguments without exposing them', async () => {
@@ -560,6 +586,60 @@ test('MCP decisions work for arbitrary tool arguments without exposing them', as
   assert.deepEqual(submissions, [output.map(({ id }, index) => ({
     type: 'mcp_approval_response', approval_request_id: id, approve: decisions[index],
   }))]);
+});
+
+test('MCP approval preserves confirmed HTTP rejections and blocks replay after ambiguous failures', async () => {
+  const scenarios = [
+    { status: 400, code: 'missing_required_parameter', outcome: 'pending', message: /rejected.*parameters/ },
+    { status: 400, code: 'agent_version_failed', outcome: 'pending', message: /deployment failed/ },
+    { status: 404, code: 'AgentEndpointNotFound', outcome: 'pending', message: /could not find the agent endpoint/ },
+    { status: 400, code: 'content_filter', outcome: 'uncertain', message: /may already have run.*HTTP 400/ },
+    { status: 404, code: 'not_found', outcome: 'uncertain', message: /may already have run.*HTTP 404/ },
+  ];
+  let scenario;
+  let submissions = 0;
+  const mock = mockEntra((_url, options) => {
+    if (!Array.isArray(JSON.parse(options.body).input)) {
+      return Response.json({ id: 'before-approval', status: 'completed', output: [
+        { type: 'mcp_approval_request', id: 'awaiting-review', name: 'lookup', server_label: 'example' },
+      ] });
+    }
+    submissions++;
+    if (!scenario) return Response.json({ id: 'after-approval', status: 'completed', output: [] });
+    return Response.json({ error: { code: scenario.code, message: 'private upstream body' } }, {
+      status: scenario.status, headers: { 'x-ms-request-id': 'approval-http-request' },
+    });
+  });
+  const request = start(mock.fetcher, undefined, entra.clientId)();
+  await request('/api/state');
+  const { id: agentId } = await addAgent(request, responsesRegistration('approval-errors'));
+  await signIn(request, mock, agentId);
+  const approvalState = async () => (await request('/api/state')).data.agents[0].approval;
+  for (const example of scenarios) {
+    scenario = example;
+    const { data } = await request('/api/chat', { agentId, message: 'Request a tool' });
+    const original = { agentId, approvalId: data.approval.id, decisions: [true] };
+    const { response, data: failure } = await request('/api/approval', original);
+    assert.equal(response.status, example.outcome === 'pending' ? example.status : 502);
+    assert.equal(failure.requestId, 'approval-http-request');
+    assert.match(failure.error, example.message);
+    const approval = await approvalState();
+    assert.equal(approval.id, original.approvalId);
+    assert.equal(approval.status, example.outcome);
+    assert.match(approval.failure, example.message);
+    assert.doesNotMatch(JSON.stringify({ failure, approval }), /private upstream body/);
+
+    if (example.outcome === 'pending') {
+      scenario = null;
+      assert.equal((await request('/api/approval', original)).response.status, 200);
+      assert.equal(await approvalState(), null);
+    } else {
+      const before = submissions;
+      assert.equal((await request('/api/approval', original)).response.status, 409);
+      assert.equal(submissions, before);
+      await request('/api/reset', { agentId });
+    }
+  }
 });
 
 test('HTTPS hosting keeps shared agent registrations behind tenant sign-in', async () => {

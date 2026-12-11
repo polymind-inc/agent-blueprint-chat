@@ -10,7 +10,7 @@ export function ApprovalForm({ requests, busy, onSubmit }) {
       if (!busy && decisions.every(decision => decision !== undefined)) onSubmit(decisions);
     }}>
       <p><strong>Tool approval required</strong></p>
-      <p>Approving allows the tool to run with the agent's arguments.</p>
+      <p>Approving allows the tool to run with the agent's arguments. Check action details in your MCP environment.</p>
       {requests.map(({ name, serverLabel }, index) => (
         <fieldset key={index} disabled={busy}>
           <legend>{requests.length > 1 && `Call ${index + 1} · `}{name ?? 'MCP tool'}

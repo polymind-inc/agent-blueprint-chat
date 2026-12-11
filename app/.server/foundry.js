@@ -116,6 +116,28 @@ function upstreamErrorDetail(result, plainText, accessToken) {
   return [code && `(${code.replaceAll(accessToken, '[redacted]')})`, safeDetail].filter(Boolean).join(' ');
 }
 
+export class ApprovalRejection extends RequestError {}
+
+const approvalValidationCodes = new Set([
+  'missing_required_parameter', 'unknown_parameter', 'unsupported_parameter', 'invalid_type',
+]);
+
+function approvalHttpError(status, result, requestId) {
+  const code = result?.error?.code ?? result?.code;
+  // Broad 400 and 404 responses can also come from a hosted agent after it has started work.
+  if (status === 400 && approvalValidationCodes.has(code)) {
+    return new ApprovalRejection(400, `Foundry rejected the approval request parameters (${code}). Check the endpoint and protocol settings.`, requestId);
+  }
+  if (status === 400 && code === 'agent_version_failed') {
+    return new ApprovalRejection(400, 'Foundry cannot invoke this agent version because its deployment failed.', requestId);
+  }
+  if (status === 404 && typeof code === 'string' &&
+      ['agentnotfound', 'agentendpointnotfound'].includes(code.toLowerCase().replaceAll('_', ''))) {
+    return new ApprovalRejection(404, 'Foundry could not find the agent endpoint. Check the URL and enabled protocols.', requestId);
+  }
+  return new RequestError(status, `The Responses API returned HTTP ${status} for the approval request.`, requestId);
+}
+
 async function postToAgent(agent, accessToken, body, fetcher, debug, stage = 'foundry-request', { onText, signal } = {}) {
   const headers = { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' };
   if (agent.protocol === 'a2a') headers['A2A-Version'] = '1.0';
@@ -130,6 +152,11 @@ async function postToAgent(agent, accessToken, body, fetcher, debug, stage = 'fo
     signal: upstreamSignal,
   }, stage, debug);
   if (!response.ok) {
+    if (body.input?.[0]?.type === 'mcp_approval_response' && [400, 404].includes(response.status)) {
+      const { result } = await readErrorResponse(response);
+      debug?.step('response', 'failed', { code: result?.error?.code ?? result?.code });
+      throw approvalHttpError(response.status, result, requestId);
+    }
     if (response.status === 400) {
       const { result, plainText } = await readErrorResponse(response);
       if (agent.protocol === 'a2a' && result?.jsonrpc === '2.0' && result.id === body.id && result.error) {

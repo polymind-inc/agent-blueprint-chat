@@ -73,12 +73,13 @@ export function Conversation({ agent, messages, pending, partialReply, signInAva
                   </details>
                 )}
                 {role === 'assistant' && index === messages.length - 1 && approval && (
-                  approval.status === 'uncertain'
-                    ? <p className="reply-approval" role="status">
-                        Could not confirm the tool decisions. The tools may already have run.
-                      </p>
-                    : <ApprovalForm key={approval.id} requests={approval.requests}
+                  <>
+                    {approval.failure && !busy && <p className="error" role="alert">{approval.failure}</p>}
+                    {approval.status !== 'uncertain' && (
+                      <ApprovalForm key={approval.id} requests={approval.requests}
                         busy={busy || approval.status === 'submitting'} onSubmit={onApproval} />
+                    )}
+                  </>
                 )}
               </div>
             </article>

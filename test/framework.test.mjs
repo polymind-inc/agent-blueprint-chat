@@ -119,6 +119,7 @@ test('server-rendered chat displays one undecided choice per pending approval', 
   assert.match(html, /<legend>Call 1 .*lookup.*sample-mcp<\/legend>/);
   assert.match(html, /<legend>Call 2 .*lookup.*sample-mcp<\/legend>/);
   assert.match(html, /Approving allows the tool to run/);
+  assert.match(html, /Check action details in your MCP environment/);
   assert.equal(html.match(/type="radio"/g)?.length, 4);
   assert.doesNotMatch(html, /checked=/);
   assert.match(html, /<button[^>]*disabled=""[^>]*>Submit decisions<\/button>/);
@@ -127,7 +128,13 @@ test('server-rendered chat displays one undecided choice per pending approval', 
   const submitting = renderToString(createElement(Conversation, { agent, messages, reconcilingApproval: true }));
   assert.equal(submitting.match(/<fieldset disabled=""/g)?.length, 2);
   assert.match(submitting, /The agent is responding/);
+  agent.approval.status = 'pending';
+  agent.approval.failure = 'The decisions were not applied. Submit them again to retry.';
+  const retry = renderToString(createElement(Conversation, { agent, messages }));
+  assert.match(retry, /role="alert">The decisions were not applied. Submit them again to retry./);
+  assert.doesNotMatch(retry, /<fieldset disabled=/);
   agent.approval.status = 'uncertain';
+  agent.approval.failure = 'Could not confirm the tool decisions. The tools may already have run.';
   const uncertain = renderToString(createElement(Conversation, { agent, messages }));
   assert.match(uncertain, /The tools may already have run/);
   assert.doesNotMatch(uncertain, /type="radio"/);
