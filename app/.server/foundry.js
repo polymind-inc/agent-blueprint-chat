@@ -217,6 +217,9 @@ const approvalDetailLabels = {
   issue_number: 'Issue', pull_number: 'Pull request',
 };
 
+// Credentials can be embedded in ordinary-looking path segments.
+const approvalCredentialPattern = /gh[pousr]_|github_pat_|xox[baprs]-|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}|sk[-_](?:proj-|svcacct-|admin-|[A-Za-z0-9]{32,})|(?:^|[/\\ ._-])sk[-_]/;
+
 function approvalDetails(raw, privateValues) {
   let args;
   try {
@@ -237,7 +240,7 @@ function approvalDetails(raw, privateValues) {
         !/^[\p{L}\p{M}\p{N}_./\\ -]+$/u.test(display) ||
         (!isPath && /[A-Za-z0-9_-]{24,}/.test(display)) ||
         /(?:^|[/\\ ._-])(?:secret|token|password|passwd|bearer|authorization|credentials?|api[_ -]?key)(?:$|[/\\ ._-])/i.test(display) ||
-        /(?:^|[/\\ ._-])(?:gh[pousr]_|github_pat_|sk[-_]|xox[baprs]-|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,})/.test(display) ||
+        approvalCredentialPattern.test(display) ||
         privateValues.some(secret => secret && display.includes(secret))) continue;
     details.push({ label: approvalDetailLabels[key], value: display });
   }

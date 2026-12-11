@@ -564,6 +564,42 @@ test('MCP write calls with hidden content can only be denied', async () => {
   }))]);
 });
 
+test('MCP approval hides credentials embedded in paths and refuses to approve those calls', async () => {
+  const syntheticSecrets = [
+    'ghp_' + 'A'.repeat(36), 'github_pat_' + 'B'.repeat(24), 'sk-proj-' + 'C'.repeat(36),
+  ];
+  const ordinaryPath = 'docs/task-prepare-the-long-file-for-release-notes.md';
+  const paths = [...syntheticSecrets.map(value => 'docs/upload' + value + '.txt'), ordinaryPath];
+  const output = paths.map((path, index) => ({
+    type: 'mcp_approval_request', id: 'read-' + index, name: 'read_file', server_label: 'files',
+    arguments: JSON.stringify({ path }),
+  }));
+  const mock = mockEntra((_url, options) => {
+    assert.equal(typeof JSON.parse(options.body).input, 'string');
+    return Response.json({ id: 'read-request', status: 'completed', output });
+  });
+  const request = start(mock.fetcher, undefined, entra.clientId)();
+  await request('/api/state');
+  const { id: agentId } = await addAgent(request, responsesRegistration('path-agent'));
+  await signIn(request, mock, agentId);
+  const { data } = await request('/api/chat', { agentId, message: 'Read the files' });
+  const restored = (await request('/api/state')).data.agents.find(item => item.id === agentId).approval;
+
+  assert.deepEqual(restored, data.approval);
+  for (const [index, secret] of syntheticSecrets.entries()) {
+    assert.equal(JSON.stringify({ data, restored }).includes(secret), false);
+    assert.deepEqual(restored.requests[index], {
+      name: 'read_file', serverLabel: 'files', details: [], canApprove: false,
+    });
+    const decisions = paths.map((_, requestIndex) => requestIndex === index);
+    const denied = await request('/api/approval', { agentId, approvalId: restored.id, decisions });
+    assert.equal(denied.response.status, 400);
+  }
+  assert.deepEqual(restored.requests.at(-1), {
+    name: 'read_file', serverLabel: 'files', details: [{ label: 'Path', value: ordinaryPath }], canApprove: true,
+  });
+});
+
 test('HTTPS hosting keeps shared agent registrations behind tenant sign-in', async () => {
   const appOrigin = 'https://chat.example.azurewebsites.net';
   const clientSecret = 'test-client-secret';
