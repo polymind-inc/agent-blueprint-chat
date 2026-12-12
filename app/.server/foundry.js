@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { eventStreamType, isEventStream, readEventData } from '../event-stream.js';
 import { appName } from '../name.js';
 import { RequestError } from './http.js';
-import { collectResponseTools } from './response-tools.js';
+import { collectResponseTools, isApprovalRequest } from './response-tools.js';
 
 const guid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const clean = value => typeof value === 'string' ? value.trim() : '';
@@ -118,8 +118,7 @@ function upstreamErrorDetail(result, plainText, accessToken) {
 
 export class ApprovalRejection extends RequestError {}
 
-function approvalHttpError(status, result, requestId) {
-  const code = result?.error?.code ?? result?.code;
+function approvalHttpError(status, code, requestId) {
   // Generic validation errors can come from a hosted agent after a tool ran.
   if (status === 400 && code === 'agent_version_failed') {
     return new ApprovalRejection(400, 'Foundry cannot invoke this agent version because its deployment failed.', requestId);
@@ -145,17 +144,15 @@ async function postToAgent(agent, accessToken, body, fetcher, debug, stage = 'fo
     signal: upstreamSignal,
   }, stage, debug);
   if (!response.ok) {
-    if (body.input?.[0]?.type === 'mcp_approval_response' && [400, 404].includes(response.status)) {
-      const { result } = await readErrorResponse(response);
-      debug?.step('response', 'failed', { code: result?.error?.code ?? result?.code });
-      throw approvalHttpError(response.status, result, requestId);
-    }
-    if (response.status === 400) {
+    const deciding = body.input?.[0]?.type === 'mcp_approval_response';
+    if (response.status === 400 || (deciding && response.status === 404)) {
       const { result, plainText } = await readErrorResponse(response);
       if (agent.protocol === 'a2a' && result?.jsonrpc === '2.0' && result.id === body.id && result.error) {
         return { result, requestId };
       }
-      debug?.step('response', 'failed', { code: result?.error?.code ?? result?.code });
+      const code = result?.error?.code ?? result?.code;
+      debug?.step('response', 'failed', { code });
+      if (deciding) throw approvalHttpError(response.status, code, requestId);
       const detail = upstreamErrorDetail(result, plainText, accessToken);
       if (agent.protocol === 'responses' && copilotConversationRequired.test(detail)) {
         throw new RequestError(400, `Copilot harness agents are unsupported in ${appName}. Choose an Agent Blueprint agent without the Copilot harness.`, requestId);
@@ -251,10 +248,6 @@ function responseConsentLinks(items, privateValues) {
   return [...links];
 }
 
-function isApprovalRequest(item) {
-  return item?.type === 'mcp_approval_request' && typeof item.id === 'string' && item.id !== '';
-}
-
 function mergeApprovalOutput(output, streamedItems) {
   const final = [];
   const positions = new Map();
@@ -311,12 +304,7 @@ export async function invokeAgent(agent, accessToken, input, thread, fetcher = f
   const requests = [...finalItems, ...streamedItems.map(({ item }) => item)]
     .filter(item => item?.type === 'oauth_consent_request');
   const consentLinks = responseConsentLinks(requests, privateValues);
-  const merged = mergeApprovalOutput(output, streamedItems);
-  const approvals = (hasInteractions ? merged.filter(isApprovalRequest) : []).map(item => {
-    const [{ name, serverLabel }] = collectResponseTools([item], privateValues);
-    return { requestId: item.id, name, serverLabel };
-  });
-  const tools = collectResponseTools(merged, privateValues);
+  const { tools, approvals } = collectResponseTools(mergeApprovalOutput(output, streamedItems), privateValues);
   const text = output
     .filter(item => item?.type === 'message' && item.role === 'assistant')
     .flatMap(item => item.content ?? [])
@@ -326,7 +314,7 @@ export async function invokeAgent(agent, accessToken, input, thread, fetcher = f
   const consentOnly = requests.length > 0 && !text.trim() && !tools.length;
   let outcome = completed && !consentOnly ? 'succeeded' : 'failed';
   if (consentLinks.length) outcome = 'awaiting-consent';
-  if (approvals.length) outcome = 'awaiting-approval';
+  if (hasInteractions && approvals.length) outcome = 'awaiting-approval';
   debug?.step('response', outcome, {
     responseId: result?.id, responseStatus: result?.status, usage: result?.usage, code: result?.error?.code, tools,
   });

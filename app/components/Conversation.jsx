@@ -3,11 +3,12 @@ import { AgentReply } from './AgentReply.jsx';
 import { ApprovalForm } from './ApprovalForm.jsx';
 import { ToolCallList } from './ToolCallList.jsx';
 
-export function Conversation({ agent, messages, pending, partialReply, signInAvailable, busy, reconcilingApproval, onApproval, onAdd, onSignIn }) {
+export function Conversation({ agent, messages, pending, partialReply, signInAvailable, busy, onApproval, onAdd, onSignIn }) {
   const container = useRef(null);
   const followingBottom = useRef(true);
   const showAdd = !agent && onAdd;
   const approval = agent?.approval;
+  const submitting = approval?.status === 'submitting';
   const pendingMessage = pending?.message;
   const visibleMessages = pendingMessage || partialReply ? [...messages] : messages;
   if (pendingMessage) visibleMessages.push({ role: 'user', text: pendingMessage });
@@ -74,10 +75,10 @@ export function Conversation({ agent, messages, pending, partialReply, signInAva
                 )}
                 {role === 'assistant' && index === messages.length - 1 && approval && (
                   <>
-                    {approval.failure && !busy && <p className="error" role="alert">{approval.failure}</p>}
+                    {approval.failure && !busy && !submitting && <p className="error" role="alert">{approval.failure}</p>}
                     {approval.status !== 'uncertain' && (
                       <ApprovalForm key={approval.id} requests={approval.requests}
-                        busy={busy || approval.status === 'submitting'} onSubmit={onApproval} />
+                        busy={busy || submitting} onSubmit={onApproval} />
                     )}
                   </>
                 )}
@@ -85,7 +86,7 @@ export function Conversation({ agent, messages, pending, partialReply, signInAva
             </article>
           ))}
         </div>
-        {(pending || reconcilingApproval) && <p className="pending" role="status">The agent is responding…</p>}
+        {(pending || submitting) && <p className="pending" role="status">The agent is responding…</p>}
       </div>
     </div>
   );

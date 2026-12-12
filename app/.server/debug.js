@@ -4,6 +4,11 @@ const historyLimit = 20;
 const identifier = /^[A-Za-z0-9_-]{1,128}$/;
 const errorCode = /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/;
 
+export function safeIdentifier(value, privateValues, pattern = identifier) {
+  return typeof value === 'string' && pattern.test(value) &&
+    !privateValues.some(secret => secret && value.includes(secret)) ? value : undefined;
+}
+
 export function startDebugRun(thread, protocol, privateValues) {
   if (!thread.debugEnabled) return;
 
@@ -15,16 +20,15 @@ export function startDebugRun(thread, protocol, privateValues) {
     responseId, responseStatus, usage, taskId, contextId, taskState, tools } = {}) {
     const entry = { stage, outcome };
     const addText = (key, value, pattern) => {
-      if (typeof value === 'string' && pattern.test(value) && !privateValues.some(secret => secret && value.includes(secret))) {
-        entry[key] = value;
-      }
+      const safe = safeIdentifier(value, privateValues, pattern);
+      if (safe) entry[key] = safe;
     };
-    addText('requestId', requestId, identifier);
+    addText('requestId', requestId);
     addText('code', code, errorCode);
-    addText('responseId', responseId, identifier);
+    addText('responseId', responseId);
     addText('responseStatus', responseStatus, /^(?:queued|in_progress|completed|failed|cancelled|incomplete)$/);
-    addText('taskId', taskId, identifier);
-    addText('contextId', contextId, identifier);
+    addText('taskId', taskId);
+    addText('contextId', contextId);
     addText('taskState', taskState, /^TASK_STATE_[A-Z_]{1,40}$/);
     if (Number.isInteger(httpStatus)) entry.httpStatus = httpStatus;
     if (Number.isInteger(rpcCode)) entry.rpcCode = rpcCode;

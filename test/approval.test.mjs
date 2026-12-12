@@ -39,6 +39,17 @@ test('Responses MCP approvals merge stream-only calls without reordering final c
   }
 });
 
+test('approval decisions include calls beyond the tool activity display limit', async () => {
+  const output = Array.from({ length: 41 }, (_, index) => ({
+    type: 'mcp_approval_request', id: String(index), name: 'lookup', server_label: 'private-token',
+  }));
+  const result = await invokeAgent({ protocol: 'responses' }, 'private-token', 'hello', {},
+    async () => Response.json({ id: 'pending', status: 'incomplete', output }));
+  assert.equal(result.tools.length, 40);
+  assert.equal(result.approvals.length, 41);
+  assert.deepEqual(result.approvals.at(-1), { requestId: '40', name: 'lookup', serverLabel: undefined });
+});
+
 test('Responses MCP approvals resume the pending response with one decision per call', async () => {
   const firstPath = 'docs/ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-overview.md';
   const first = { type: 'mcp_approval_request', id: 'approval-1', name: 'lookup', server_label: 'sample-mcp',

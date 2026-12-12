@@ -87,6 +87,7 @@ test('production chat with mocked Entra and Foundry', { timeout: 60000 }, async 
     await input.press('Enter');
     await page.locator('article[aria-busy=true]').waitFor();
     assert.ok(await input.isDisabled());
+    assert.equal(await input.inputValue(), '');
     const conversation = page.locator('.conversation');
     await conversation.evaluate(element => {
       if (element.scrollTop <= 0) throw new Error('Expected the preview to scroll');
@@ -98,6 +99,7 @@ test('production chat with mocked Entra and Foundry', { timeout: 60000 }, async 
     assert.equal(await conversation.evaluate(element => element.scrollTop), 0);
     upstream.close();
     await page.getByRole('alert').waitFor();
+    assert.equal(await input.inputValue(), 'Resume this');
     await page.reload();
     assert.equal(await input.inputValue(), 'Resume this');
     assert.equal(await page.getByRole('article').count(), 0);
@@ -139,6 +141,31 @@ test('production chat with mocked Entra and Foundry', { timeout: 60000 }, async 
     await page.getByText(/tools may already have run/i).waitFor();
     assert.equal(await submit.count(), 0);
     assert.ok(await input.isDisabled());
+  });
+
+  await t.test('failed approval refreshes keep each agent disabled until state recovers', async subtest => {
+    const { page, input } = await openChat(subtest);
+    await page.route('**/api/approval', route => route.abort());
+    await page.route('**/api/state', route => route.abort());
+    const submit = page.getByRole('button', { name: 'Submit decisions' });
+    for (const name of ['Alpha', 'Beta']) {
+      await page.getByRole('button', { name: new RegExp(name + '.*Responses') }).click();
+      responses.push(Response.json({ id: name, status: 'incomplete', output: [
+        { type: 'mcp_approval_request', id: name, name: 'lookup' },
+      ] }));
+      await input.fill('Use tool');
+      await input.press('Enter');
+      await page.getByRole('radio', { name: 'Approve' }).check();
+      await submit.click();
+      await page.getByText('The agent is responding…').waitFor();
+    }
+    await page.getByRole('button', { name: /Alpha.*Responses/ }).click();
+    await page.getByRole('heading', { name: 'Alpha' }).waitFor();
+    const approve = page.getByRole('radio', { name: 'Approve' });
+    assert.ok(await approve.isDisabled());
+    await page.unroute('**/api/state');
+    await approve.check();
+    assert.ok(await submit.isEnabled());
   });
 
   await t.test('consent links survive reload and stay out of copied diagnostics', async subtest => {

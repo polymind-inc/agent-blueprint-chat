@@ -9,6 +9,7 @@ import { DebugPanel } from './DebugPanel.jsx';
 import { Sidebar } from './Sidebar.jsx';
 
 const noMessages = [];
+const readState = () => requestApi('state').catch(() => null);
 const suggestions = ['What can you do?', 'Please remember the context of this conversation.'];
 
 export function App({ initialState, initialSearch }) {
@@ -19,10 +20,9 @@ export function App({ initialState, initialSearch }) {
   const [selected, setSelected] = useState(initialAgent?.id ?? null);
   const [draft, setDraft] = useState(initialAgent?.draft ?? '');
   const [pending, setPending] = useState(null);
-  const [approvalSync, setApprovalSync] = useState(null);
   const [partialReply, setPartialReply] = useState('');
   const [error, setError] = useState(() => authError(initialParams));
-  const [busy, setBusy] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
   const [editor, setEditor] = useState(null);
   const [debugOpen, setDebugOpen] = useState(Boolean(initialAgent?.debugEnabled));
   const messageInput = useRef(null);
@@ -30,8 +30,8 @@ export function App({ initialState, initialSearch }) {
   const focusComposer = useRef(false);
   const drafts = useRef(new Map());
   const agent = state.agents.find(item => item.id === selected);
-  const reconcilingApproval = Boolean(agent && (approvalSync === agent.id || agent.approval?.status === 'submitting'));
-  const canInteract = Boolean(agent?.connected) && !busy && !reconcilingApproval;
+  const busy = actionBusy || Boolean(pending);
+  const canInteract = Boolean(agent?.connected) && !busy && agent.approval?.status !== 'submitting';
   const canSend = canInteract && !agent.approval;
   const messages = agent?.messages ?? noMessages;
   const home = !messages.length && !pending;
@@ -52,26 +52,20 @@ export function App({ initialState, initialSearch }) {
   }, [searchParams, selected, setSearchParams]);
 
   useEffect(() => {
-    if (!reconcilingApproval || busy) return;
+    if (busy || agent?.approval?.status !== 'submitting') return;
     let active = true;
-    let timer;
     async function refresh() {
-      const current = await requestApi('state').catch(() => null);
+      const current = await readState();
       if (!active) return;
-      if (current) {
-        setState(current);
-        setApprovalSync(null);
-      }
-      if (!current || current.agents.find(item => item.id === selected)?.approval?.status === 'submitting') {
-        timer = setTimeout(refresh, 1000);
-      }
+      if (current) setState(current);
+      else timer = setTimeout(refresh, 1000);
     }
-    timer = setTimeout(refresh, 1000);
+    let timer = setTimeout(refresh, 1000);
     return () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [reconcilingApproval, busy, selected]);
+  }, [agent, busy]);
 
   useLayoutEffect(() => {
     if (canSend && focusComposer.current) {
@@ -112,10 +106,20 @@ export function App({ initialState, initialSearch }) {
     navigating.current = true;
   }
 
-  async function handleAccount() {
-    setBusy(true);
+  async function runAction(action) {
+    setActionBusy(true);
     setError('');
     try {
+      await action();
+    } catch (failure) {
+      setError(failure.message);
+    } finally {
+      if (!navigating.current) setActionBusy(false);
+    }
+  }
+
+  function handleAccount() {
+    return runAction(async () => {
       if (!state.account) {
         const { authorizeUrl } = await requestApi('login', { agentId: selected });
         navigate(authorizeUrl);
@@ -124,11 +128,7 @@ export function App({ initialState, initialSearch }) {
         setState(signedOut);
         select(signedOut.agents.find(item => item.id === selected) ?? signedOut.agents[0]);
       }
-    } catch (failure) {
-      setError(failure.message);
-    } finally {
-      if (!navigating.current) setBusy(false);
-    }
+    });
   }
 
   async function saveRegistration(payload, editing) {
@@ -148,45 +148,30 @@ export function App({ initialState, initialSearch }) {
     drafts.current.delete(editing.id);
   }
 
-  async function resetConversation() {
-    setBusy(true);
-    setError('');
-    try {
+  function resetConversation() {
+    focusComposer.current = true;
+    return runAction(async () => {
       const result = await requestApi('reset', { agentId: agent.id });
-      updateAgent(agent.id, { messages: result.messages, approval: result.approval, draft: undefined });
+      updateAgent(agent.id, { ...result, draft: undefined });
       setDraft('');
-    } catch (failure) {
-      setError(failure.message);
-    } finally {
-      focusComposer.current = true;
-      setBusy(false);
-    }
+    });
   }
 
-  async function toggleDebugRecording(enabled) {
-    setBusy(true);
-    setError('');
-    try {
+  function toggleDebugRecording(enabled) {
+    return runAction(async () => {
       updateAgent(agent.id, await requestApi('debug', { agentId: agent.id, enabled }));
-    } catch (failure) {
-      setError(failure.message);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   function send(event) {
     event.preventDefault();
-    const submittedDraft = draft;
-    const message = submittedDraft.trim();
+    const message = draft.trim();
     if (!canSend || !message) return;
-    setDraft('');
-    return runTurn('chat', { message }, submittedDraft);
+    return runTurn('chat', { message });
   }
 
-  async function runTurn(operation, payload, submittedDraft) {
-    setBusy(true);
-    setPending({ message: payload.message });
+  async function runTurn(operation, payload) {
+    setPending(payload);
     setError('');
     try {
       const result = await requestApi(operation, { agentId: agent.id, ...payload },
@@ -195,16 +180,16 @@ export function App({ initialState, initialSearch }) {
         navigate(result.authorizeUrl);
         return;
       }
+      if (operation === 'chat') setDraft('');
       updateAgent(agent.id, {
         messages: result.messages, singleTurn: result.singleTurn, approval: result.approval, draft: undefined,
         debugRuns: result.debugRuns ?? agent.debugRuns,
       });
     } catch (failure) {
-      if (submittedDraft !== undefined) setDraft(submittedDraft);
       if (failure.debugRuns) updateAgent(agent.id, { debugRuns: failure.debugRuns });
       const deciding = operation === 'approval';
       if (deciding || failure.status === 401 || failure.status === 409) {
-        const current = await requestApi('state').catch(() => null);
+        const current = await readState();
         if (current) {
           setState(current);
           const refreshedAgent = current.agents.find(item => item.id === selected);
@@ -213,7 +198,7 @@ export function App({ initialState, initialSearch }) {
           if (deciding && current.account && refreshedAgent &&
               (approval?.status !== 'pending' || approval.id !== payload.approvalId || approval.failure)) return;
         } else if (deciding) {
-          setApprovalSync(agent.id);
+          updateAgent(agent.id, { approval: { ...agent.approval, status: 'submitting' } });
           return;
         }
       }
@@ -223,7 +208,6 @@ export function App({ initialState, initialSearch }) {
         focusComposer.current = true;
         setPending(null);
         setPartialReply('');
-        setBusy(false);
       }
     }
   }
@@ -257,7 +241,7 @@ export function App({ initialState, initialSearch }) {
               runTurn('approval', { approvalId: agent.approval.id, decisions });
             }
           }}
-          signInAvailable={state.signInAvailable} busy={busy || reconcilingApproval} reconcilingApproval={reconcilingApproval}
+          signInAvailable={state.signInAvailable} busy={busy}
           onAdd={state.registrationLocked ? undefined : add} onSignIn={handleAccount} />
         <footer className="composer-area">
           <div className="content">
@@ -265,7 +249,7 @@ export function App({ initialState, initialSearch }) {
             {agent?.connected && <form id="composer" onSubmit={send} noValidate>
               <label className="visually-hidden" htmlFor="message">Message</label>
               <textarea id="message" ref={messageInput} rows={2} maxLength={4000} placeholder="Type a message" required disabled={!canSend}
-                value={draft} onChange={event => setDraft(event.target.value)} onKeyDown={handleComposerKey} />
+                value={pending?.message ? '' : draft} onChange={event => setDraft(event.target.value)} onKeyDown={handleComposerKey} />
               <div className="composer-actions">
                 <p className="hint">{agent.approval?.status === 'uncertain' ? 'Start a new chat to continue.'
                   : agent.approval ? 'Resolve the tool approval to continue.' : 'Enter to send · Shift + Enter for a new line'}</p>
