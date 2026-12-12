@@ -443,11 +443,10 @@ export function createChatService({
         thread.singleTurn = result.singleTurn;
         thread.approval = result.approvals?.length ? { id: randomId(), status: 'pending', requests: result.approvals } : undefined;
         delete thread.draft;
-        if (!deciding) thread.messages.push({ role: 'user', text: input });
-        thread.messages.push({
-          role: 'assistant', text: result.text, tools: result.tools, consentLinks: result.consentLinks,
-        });
-        thread.messages = thread.messages.slice(-100);
+        // A previous SSE result may still reference the old history while waiting for a reader.
+        const reply = { role: 'assistant', text: result.text, tools: result.tools, consentLinks: result.consentLinks };
+        const turn = deciding ? [reply] : [{ role: 'user', text: input }, reply];
+        thread.messages = thread.messages.concat(turn).slice(-100);
         debug?.finish(thread.approval ? 'awaiting-approval' : result.consentLinks ? 'awaiting-consent' : 'succeeded');
         return { status: 200, result: {
           messages: thread.messages, singleTurn: thread.singleTurn, approval: approvalState(thread), debugRuns: diagnostics,

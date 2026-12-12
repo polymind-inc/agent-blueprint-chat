@@ -143,6 +143,32 @@ test('Responses chat displays deltas before completion and commits only complete
   assert.equal((await state()).draft, undefined);
 });
 
+test('a delayed SSE result keeps the history and approval state of its own turn', async () => {
+  const mock = mockEntra((_url, options) => JSON.parse(options.body).stream
+    ? foundryResponse({ id: 'first', status: 'completed', output: [] }, { stream: true })
+    : foundryResponse({ id: 'second', status: 'incomplete', output: [
+      { type: 'mcp_approval_request', id: 'lookup', name: 'lookup' },
+    ] }));
+  const request = start(mock.fetcher, undefined, entra.clientId)();
+  await request('/api/state');
+  const { id: agentId } = await addAgent(request, responsesRegistration('delayed'));
+  await signIn(request, mock, agentId);
+
+  const { response } = await request('/api/chat', { agentId, message: 'First' }, origin, eventStreamType);
+  await new Promise(resolve => setImmediate(resolve));
+  const first = (await request('/api/state')).data.agents[0];
+  assert.equal(first.messages.length, 2);
+  const { data: second } = await request('/api/chat', { agentId, message: 'Second' });
+  assert.equal(second.messages.length, 4);
+  assert.equal(second.approval.status, 'pending');
+
+  const events = readEventData(response.body);
+  const { result } = JSON.parse((await events.next()).value);
+  assert.deepEqual(result.messages, first.messages);
+  assert.equal(result.approval, null);
+  assert.equal((await events.next()).done, true);
+});
+
 test('Responses chat waits for downstream reads and surfaces sanitized upstream stream errors', { timeout: 5000 }, async () => {
   const upstreamRead = Promise.withResolvers();
   const encoder = new TextEncoder();
