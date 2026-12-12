@@ -52,6 +52,7 @@ test('debug captures safe metadata only when enabled and retains the latest 20 r
   assert.equal(failure.response.status, 400);
   assert.equal(failure.data.debugRuns[0].outcome, 'failed');
   assert.equal(failure.data.debugRuns[0].steps.at(-1).code, 'BadRequest');
+  assert.equal(failure.data.requestId, undefined);
   assert.doesNotMatch(JSON.stringify(failure.data.debugRuns), /private-|not-for-diagnostics|token-api:\/\//);
   for (let index = 0; index < 20; index += 1) await send('retention check');
   const stored = (await request('/api/state')).data.agents.find(item => item.id === agent.id).debugRuns;

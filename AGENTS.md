@@ -11,3 +11,10 @@ Read [ARCHITECTURE.md](ARCHITECTURE.md) before changing service boundaries. Use 
 [verification guide](docs/testing.md) to select focused checks. For bug fixes, reproduce
 the failure in a test first. Keep [protocol transitions](docs/protocols.md) and
 [data handling rules](docs/security.md) consistent with the implementation.
+
+## Simplicity
+
+- After addressing review comments, review the whole diff and remove obsolete branches and duplicate work.
+- Derive state from existing values when possible. Add a flag only for a distinct state.
+- Share validation and error handling where the rules match. Keep protocol differences explicit.
+- Preserve tested behavior and security boundaries when simplifying code.

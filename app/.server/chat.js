@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { sameAgentConnection } from '../agent-settings.js';
 import { eventStreamType } from '../event-stream.js';
 import { appName } from '../name.js';
-import { startDebugRun } from './debug.js';
+import { safeIdentifier, startDebugRun } from './debug.js';
 import { createEntraClient, normalizeClientId, normalizeTenantId } from './entra.js';
 import { ApprovalRejection, invokeAgent, normalizeAgent } from './foundry.js';
 import { logServerError, privateHeaders, readJson, RequestError } from './http.js';
@@ -79,9 +79,9 @@ function streamChat(request, headers, run, deciding) {
         }
       }, signal);
       if (!signal.aborted) {
-        const event = { type: 'result', status: response.status, result: await response.json() };
-        if (!deciding) await send(event);
-        else if (!signal.aborted) enqueue(event);
+        const event = { type: 'result', ...response };
+        if (deciding) enqueue(event);
+        else await send(event);
       }
     } catch (error) {
       if (!signal.aborted) {
@@ -118,18 +118,18 @@ export function createChatService({
   const entra = clientId && createEntraClient({ clientId, tenantId, clientSecret, redirectUri: `${origin}/auth/callback`, fetcher });
   const { agents, save } = loadAgentRegistry(registryPath, logger);
 
-  function errorResponse(error, headers, debugRuns, privateValues = []) {
-    const secrets = [clientSecret, ...privateValues];
+  function errorResult(error, secrets, debugRuns) {
     if (error instanceof RequestError) {
       if (error.cause) logServerError(logger, appName, error, secrets);
-      return Response.json({ error: error.message, requestId: error.requestId, debugRuns }, { status: error.status, headers });
+      const requestId = safeIdentifier(error.requestId, secrets);
+      return { status: error.status, result: { error: error.message, requestId, debugRuns } };
     }
     if (error?.name === 'TimeoutError') {
-      return Response.json({ error: 'The agent did not respond in time.', debugRuns }, { status: 504, headers });
+      return { status: 504, result: { error: 'The agent did not respond in time.', debugRuns } };
     }
     // Network failures and unexpected exceptions both land here, so keep the cause in the server log.
     logServerError(logger, `${appName} request failed`, error, secrets);
-    return Response.json({ error: 'Could not reach Foundry. Check the connection settings and the server log.', debugRuns }, { status: 502, headers });
+    return { status: 502, result: { error: 'Could not reach Foundry. Check the connection settings and the server log.', debugRuns } };
   }
 
   function stateFor(session) {
@@ -427,7 +427,8 @@ export function createChatService({
           if (!deciding) thread.draft = input;
           debug?.step('consent', 'interaction-required');
           debug?.finish('awaiting-consent');
-          return json({ authorizeUrl: beginAuth(session, agent.id, session.identity, agent.scope, debug), debugRuns: diagnostics });
+          const authorizeUrl = beginAuth(session, agent.id, session.identity, agent.scope, debug);
+          return { status: 200, result: { authorizeUrl, debugRuns: diagnostics } };
         }
         privateValues.push(accessToken, session.refreshToken);
         // Finish an already submitted decision even if the browser closes the stream.
@@ -442,13 +443,14 @@ export function createChatService({
         thread.singleTurn = result.singleTurn;
         thread.approval = result.approvals?.length ? { id: randomId(), status: 'pending', requests: result.approvals } : undefined;
         delete thread.draft;
-        if (!deciding) thread.messages.push({ role: 'user', text: input });
-        thread.messages.push({
-          role: 'assistant', text: result.text, tools: result.tools, consentLinks: result.consentLinks,
-        });
-        thread.messages = thread.messages.slice(-100);
+        // A previous SSE result may still reference the old history while waiting for a reader.
+        const reply = { role: 'assistant', text: result.text, tools: result.tools, consentLinks: result.consentLinks };
+        const turn = deciding ? [reply] : [{ role: 'user', text: input }, reply];
+        thread.messages = thread.messages.concat(turn).slice(-100);
         debug?.finish(thread.approval ? 'awaiting-approval' : result.consentLinks ? 'awaiting-consent' : 'succeeded');
-        return json({ messages: thread.messages, singleTurn: thread.singleTurn, approval: approvalState(thread), debugRuns: diagnostics });
+        return { status: 200, result: {
+          messages: thread.messages, singleTurn: thread.singleTurn, approval: approvalState(thread), debugRuns: diagnostics,
+        } };
       } catch (error) {
         if (error?.status === 401) {
           delete thread.accessToken;
@@ -456,6 +458,10 @@ export function createChatService({
         }
         const timedOut = error?.name === 'TimeoutError' || error?.cause?.name === 'TimeoutError';
         debug?.finish(timedOut ? 'timeout' : 'failed');
+        if (signal?.aborted && !approvalDispatched) {
+          if (deciding) approval.failure = 'The decisions were not submitted. Submit them again to retry.';
+          return;
+        }
         // An upstream failure can arrive after a tool has run. Only retry a known admission rejection.
         const rejected = error instanceof ApprovalRejection;
         if (approvalDispatched && !rejected) {
@@ -466,16 +472,12 @@ export function createChatService({
           error = new RequestError(502, `Could not confirm the tool decisions. The tools may already have run.${upstreamStatus}`,
             error?.requestId, { cause });
         }
-        if (deciding) {
-          if (approval.status === 'uncertain') approval.failure = error.message;
-          else if (rejected) approval.failure = `${error.message} The decisions were not applied. Submit them again to retry.`;
-          else if (signal?.aborted) approval.failure = 'The decisions were not submitted. Submit them again to retry.';
-          const requestId = error?.requestId;
-          if (approval.failure && typeof requestId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(requestId) &&
-              !privateValues.some(secret => secret && requestId.includes(secret))) approval.failure += ` (${requestId})`;
+        const failure = errorResult(error, privateValues, diagnostics);
+        if (approvalDispatched) {
+          approval.failure = rejected ? `${error.message} The decisions were not applied. Submit them again to retry.` : error.message;
+          if (failure.result.requestId) approval.failure += ` (${failure.result.requestId})`;
         }
-        if (!signal?.aborted) return errorResponse(error, headers, diagnostics, privateValues);
-        if (approvalDispatched && error.cause) logServerError(logger, appName, error, privateValues);
+        return failure;
       } finally {
         if (deciding && approval.status === 'submitting') approval.status = 'pending';
         thread.busy = false;
@@ -485,7 +487,8 @@ export function createChatService({
       if (!deciding) thread.draft = input;
       return streamChat(req, headers, run, deciding);
     }
-    return run();
+    const { result, status } = await run();
+    return json(result, status);
   }
 
   return async (request, operation) => {
@@ -493,7 +496,8 @@ export function createChatService({
     try {
       return await handle(request, operation, headers);
     } catch (error) {
-      return errorResponse(error, headers, undefined, [sessionCookie(request)]);
+      const { result, status } = errorResult(error, [clientSecret, sessionCookie(request)]);
+      return Response.json(result, { status, headers });
     }
   };
 }

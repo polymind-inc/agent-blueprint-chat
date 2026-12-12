@@ -134,7 +134,7 @@ test('server-rendered chat displays one undecided choice per pending approval', 
   assert.match(html, /<button[^>]*disabled=""[^>]*>Submit decisions<\/button>/);
   assert.doesNotMatch(html, /<input[^>]*disabled=/);
   agent.approval.status = 'submitting';
-  const submitting = renderToString(createElement(Conversation, { agent, messages, reconcilingApproval: true }));
+  const submitting = renderToString(createElement(Conversation, { agent, messages }));
   assert.equal(submitting.match(/<fieldset disabled=""/g)?.length, 2);
   assert.match(submitting, /The agent is responding/);
   agent.approval.status = 'pending';

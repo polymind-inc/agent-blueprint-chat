@@ -1,4 +1,5 @@
 import { toolStatusLabels, toolTypeLabels, webSearchActionLabels } from '../tool-calls.js';
+import { safeIdentifier } from './debug.js';
 
 const maxToolCalls = 40;
 const clientTools = new Set(['function_call', 'custom_tool_call', 'computer_call', 'local_shell_call']);
@@ -16,10 +17,14 @@ function resultDetails(type, item, result) {
   };
 }
 
+export function isApprovalRequest(item) {
+  return item?.type === 'mcp_approval_request' && typeof item.id === 'string' && item.id !== '';
+}
+
 export function collectResponseTools(output, privateValues) {
-  const metadata = value => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,128}$/.test(value)
-    && !privateValues.some(secret => secret && value.includes(secret)) ? value : undefined;
+  const metadata = value => safeIdentifier(value, privateValues, /^[A-Za-z0-9_.-]{1,128}$/);
   const items = [];
+  const approvals = [];
   const results = new Map();
 
   for (const item of output) {
@@ -30,14 +35,17 @@ export function collectResponseTools(output, privateValues) {
 
     const callId = metadata(item.call_id);
     const key = callId && `${type}:${callId}`;
-    if (isOutput && key) {
-      results.set(key, item);
-    } else if (!isOutput && items.length < maxToolCalls) {
-      items.push({ item, type, callId, key });
+    if (isOutput) {
+      if (key) results.set(key, item);
+      continue;
     }
+    const name = metadata(item.name);
+    const serverLabel = metadata(item.server_label);
+    if (isApprovalRequest(item)) approvals.push({ requestId: item.id, name, serverLabel });
+    if (items.length < maxToolCalls) items.push({ item, type, callId, key, name, serverLabel });
   }
 
-  return items.map(({ item, type, callId, key }) => {
+  const tools = items.map(({ item, type, callId, key, name, serverLabel }) => {
     const result = results.get(key);
     const reportedStatus = metadata(item.status);
     const resultStatus = metadata(result?.status);
@@ -52,11 +60,12 @@ export function collectResponseTools(output, privateValues) {
     }
 
     return {
-      type, name: metadata(item.name), status: Object.hasOwn(toolStatusLabels, status) ? status : undefined,
+      type, name, status: Object.hasOwn(toolStatusLabels, status) ? status : undefined,
       reportedStatus: reportedStatus !== status ? reportedStatus : undefined,
-      callId, itemId: metadata(item.id), resultItemId: metadata(result?.id), serverLabel: metadata(item.server_label),
+      callId, itemId: metadata(item.id), resultItemId: metadata(result?.id), serverLabel,
       errorCode: metadata(result?.error?.code ?? item.error?.code),
       ...resultDetails(type, item, result),
     };
   });
+  return { tools, approvals };
 }
