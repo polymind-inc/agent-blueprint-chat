@@ -118,16 +118,9 @@ function upstreamErrorDetail(result, plainText, accessToken) {
 
 export class ApprovalRejection extends RequestError {}
 
-const approvalValidationCodes = new Set([
-  'missing_required_parameter', 'unknown_parameter', 'unsupported_parameter', 'invalid_type',
-]);
-
 function approvalHttpError(status, result, requestId) {
   const code = result?.error?.code ?? result?.code;
-  // Broad 400 and 404 responses can also come from a hosted agent after it has started work.
-  if (status === 400 && approvalValidationCodes.has(code)) {
-    return new ApprovalRejection(400, `Foundry rejected the approval request parameters (${code}). Check the endpoint and protocol settings.`, requestId);
-  }
+  // Generic validation errors can come from a hosted agent after a tool ran.
   if (status === 400 && code === 'agent_version_failed') {
     return new ApprovalRejection(400, 'Foundry cannot invoke this agent version because its deployment failed.', requestId);
   }
@@ -229,12 +222,29 @@ async function readResponsesStream(body, onText, requestId, accessToken, signal)
   throw new RequestError(502, 'The agent did not complete its response.', requestId);
 }
 
+function safeConsentValue(link, privateValues) {
+  // Inspect nested redirect parameters without rewriting the signed URL.
+  // Only the original URL must escape every percent sign. %25 can decode to literal text.
+  if (/%(?![0-9a-f]{2})/i.test(link)) return false;
+  let value = link;
+  for (let depth = 0; ; depth++) {
+    if (privateValues.some(secret => secret && value.includes(secret))) return false;
+    if (!/%[0-9a-f]{2}/i.test(value)) return true;
+    if (depth === 3) return false;
+    try {
+      value = value.replace(/(?:%[0-9a-f]{2})+/gi, encoded => decodeURIComponent(encoded));
+    } catch {
+      return false;
+    }
+  }
+}
+
 function responseConsentLinks(items, privateValues) {
   const links = new Set();
   for (const item of items) {
     const link = item?.consent_link;
-    if (item?.type !== 'oauth_consent_request' || typeof link !== 'string' || !/^https:\/\/[^/?#]/i.test(link) ||
-        /[\s\u0000-\u001f\u007f\\]/.test(link) || privateValues.some(secret => secret && link.includes(secret))) continue;
+    if (typeof link !== 'string' || !/^https:\/\/[^/?#]/i.test(link) ||
+        /[\s\u0000-\u001f\u007f\\]/.test(link) || !safeConsentValue(link, privateValues)) continue;
     const url = URL.parse(link);
     if (url?.hostname && !url.username && !url.password) links.add(link);
   }
@@ -245,32 +255,42 @@ function isApprovalRequest(item) {
   return item?.type === 'mcp_approval_request' && typeof item.id === 'string' && item.id !== '';
 }
 
-function mergeApprovalRequests(finalItems, streamedItems) {
-  const finalApprovals = [];
-  const finalPositions = new Map();
-  for (const item of finalItems) {
-    if (!isApprovalRequest(item) || finalPositions.has(item.id)) continue;
-    finalPositions.set(item.id, finalApprovals.length);
-    finalApprovals.push(item);
+function mergeApprovalOutput(output, streamedItems) {
+  const final = [];
+  const positions = new Map();
+  for (const item of output) {
+    if (isApprovalRequest(item)) {
+      if (positions.has(item.id)) continue;
+      positions.set(item.id, final.length);
+    }
+    final.push(item);
   }
 
-  const streamedApprovals = streamedItems.filter(({ item }) => isApprovalRequest(item))
-    .sort((a, b) => (a.outputIndex ?? Number.MAX_VALUE) - (b.outputIndex ?? Number.MAX_VALUE));
+  const streamed = streamedItems.filter(({ item }) => isApprovalRequest(item))
+    .sort((a, b) => (a.outputIndex ?? Infinity) - (b.outputIndex ?? Infinity));
   const merged = [];
+  let cursor = 0;
   let pending = [];
-  let nextFinal = 0;
-  // The final list can be compacted. Use shared IDs to place stream-only calls.
-  for (const { item } of streamedApprovals) {
-    const position = finalPositions.get(item.id);
-    if (position === undefined) {
-      pending.push(item);
-    } else if (position >= nextFinal) {
-      merged.push(...finalApprovals.slice(nextFinal, position), ...pending, finalApprovals[position]);
-      pending = [];
-      nextFinal = position + 1;
+  // A shared ID bounds the insertion point even when the final output is compacted.
+  function flush(end) {
+    for (const { item, outputIndex } of pending) {
+      while (cursor < end && merged.length < (outputIndex ?? Infinity)) merged.push(final[cursor++]);
+      merged.push(item);
+    }
+    pending = [];
+    while (cursor < end) merged.push(final[cursor++]);
+  }
+
+  for (const entry of streamed) {
+    const position = positions.get(entry.item.id);
+    if (position === undefined) pending.push(entry);
+    else if (position >= cursor) {
+      flush(position);
+      merged.push(final[cursor++]);
     }
   }
-  return merged.concat(finalApprovals.slice(nextFinal), pending);
+  flush(final.length);
+  return merged;
 }
 
 export async function invokeAgent(agent, accessToken, input, thread, fetcher = fetch,
@@ -288,16 +308,23 @@ export async function invokeAgent(agent, accessToken, input, thread, fetcher = f
   const hasInteractions = hasResponseId && (completed || result.status === 'incomplete');
   const finalItems = hasInteractions ? output : [];
   const streamedItems = hasInteractions ? interactionItems : [];
-  const consentLinks = responseConsentLinks([...finalItems, ...streamedItems.map(({ item }) => item)], privateValues);
-  const orderedApprovals = mergeApprovalRequests(finalItems, streamedItems);
-  const approvals = orderedApprovals.map(item => {
+  const requests = [...finalItems, ...streamedItems.map(({ item }) => item)]
+    .filter(item => item?.type === 'oauth_consent_request');
+  const consentLinks = responseConsentLinks(requests, privateValues);
+  const merged = mergeApprovalOutput(output, streamedItems);
+  const approvals = (hasInteractions ? merged.filter(isApprovalRequest) : []).map(item => {
     const [{ name, serverLabel }] = collectResponseTools([item], privateValues);
     return { requestId: item.id, name, serverLabel };
   });
-  const tools = collectResponseTools([...output,
-    ...orderedApprovals.filter(item => !output.includes(item)),
-  ], privateValues);
-  let outcome = completed ? 'succeeded' : 'failed';
+  const tools = collectResponseTools(merged, privateValues);
+  const text = output
+    .filter(item => item?.type === 'message' && item.role === 'assistant')
+    .flatMap(item => item.content ?? [])
+    .map(item => item.type === 'output_text' ? item.text : item.type === 'refusal' ? item.refusal : '')
+    .filter(Boolean)
+    .join('\n');
+  const consentOnly = requests.length > 0 && !text.trim() && !tools.length;
+  let outcome = completed && !consentOnly ? 'succeeded' : 'failed';
   if (consentLinks.length) outcome = 'awaiting-consent';
   if (approvals.length) outcome = 'awaiting-approval';
   debug?.step('response', outcome, {
@@ -306,12 +333,6 @@ export async function invokeAgent(agent, accessToken, input, thread, fetcher = f
   if (outcome === 'failed') {
     throw new RequestError(502, 'The agent did not complete its response.', requestId);
   }
-  const text = output
-    .filter(item => item?.type === 'message' && item.role === 'assistant')
-    .flatMap(item => item.content ?? [])
-    .map(item => item.type === 'output_text' ? item.text : item.type === 'refusal' ? item.refusal : '')
-    .filter(Boolean)
-    .join('\n');
   const fallback = tools.length ? 'The agent returned tool activity without a text reply.' : 'The agent did not return any text.';
   return {
     text: text || (consentLinks.length || approvals.length ? '' : fallback),

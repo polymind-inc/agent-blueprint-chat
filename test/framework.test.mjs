@@ -1,9 +1,18 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rmdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { request as httpRequest } from 'node:http';
 import { test } from 'node:test';
 import { createServer } from 'vite';
 
 test('framework development serves server-rendered HTML, session cookies and resource routes', async t => {
+  const registry = await mkdtemp(join(tmpdir(), 'chat-framework-'));
+  t.after(() => rmdir(registry));
+  Object.assign(process.env, {
+    AGENT_REGISTRY_DIR: registry, CONTAINER_APP_NAME: '', PORT: '4317',
+    ENTRA_CLIENT_ID: '', ENTRA_TENANT_ID: '', ENTRA_CLIENT_SECRET: '',
+  });
   const vite = await createServer({ server: { host: '127.0.0.1', port: 0 } });
   t.after(() => vite.close());
   await vite.listen();
@@ -55,7 +64,7 @@ test('framework development serves server-rendered HTML, session cookies and res
 
   const state = await request('/api/state');
   assert.equal(state.status, 200);
-  assert.ok(Array.isArray(JSON.parse(state.body).agents));
+  assert.deepEqual(JSON.parse(state.body).agents, []);
   assert.equal(state.headers['set-cookie'], undefined);
   const callback = await request('/auth/callback?state=invalid');
   assert.equal(callback.status, 303);

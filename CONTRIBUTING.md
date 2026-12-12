@@ -16,6 +16,10 @@ npm test
 npm run build
 ```
 
+Run both commands with `npm run verify`. See [the verification guide](docs/testing.md)
+for focused checks, Playwright setup and the container smoke test.
+Read [the architecture overview](ARCHITECTURE.md) before changing service boundaries.
+
 GitHub Actions runs these checks on Ubuntu and Windows for pull requests and pushes to `master`. The tests use Node's test runner and mocked Entra and Foundry responses. Keep automated checks runnable without an Azure subscription or credentials.
 
 Edit [`azuredeploy.bicep`](azuredeploy.bicep) to change the Azure deployment. Regenerate the ARM JSON that the Deploy to Azure button reads with the same Bicep version used in CI.

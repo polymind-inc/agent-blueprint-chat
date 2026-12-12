@@ -12,6 +12,7 @@
 
 - [ ] `npm test`
 - [ ] `npm run build`
+- [ ] Relevant focused checks from `docs/testing.md`, including `npm run test:e2e` for browser changes (remove if inapplicable)
 
 <!-- Explain any skipped checks. Remove the manual verification fields if they do not apply. -->
 
