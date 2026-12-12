@@ -193,6 +193,12 @@ main {
 .reply-consent p, .reply-consent ul { margin: 0; }
 .reply-consent ul { list-style: none; padding: 0; margin-top: 4px; }
 .reply-consent a { color: #383e8a; font-weight: 650; text-underline-offset: .16em; }
+.reply-approval { display: grid; gap: 8px; margin-top: 10px; font-size: 14px; }
+.reply-approval p { margin: 0; }
+.reply-approval fieldset { min-width: 0; margin: 0; border: 1px solid var(--border); border-radius: 8px; }
+.reply-approval legend { overflow-wrap: anywhere; }
+.reply-approval label { display: inline-flex; align-items: center; gap: 4px; margin-inline-end: 16px; }
+.reply-approval button { justify-self: start; }
 .reply-tools { margin-top: 9px; padding-top: 7px; border-top: 1px solid var(--border); color: #414666; font-size: 12px; overflow-wrap: anywhere; }
 .reply-tools summary { width: fit-content; cursor: pointer; font-weight: 650; }
 .reply-tools .tool-calls { gap: 8px; padding-inline-start: 0; list-style: none; }

@@ -1,13 +1,17 @@
 import { useLayoutEffect, useRef } from 'react';
 import { AgentReply } from './AgentReply.jsx';
+import { ApprovalForm } from './ApprovalForm.jsx';
 import { ToolCallList } from './ToolCallList.jsx';
 
-export function Conversation({ agent, messages, pending, partialReply, signInAvailable, busy, onAdd, onSignIn }) {
+export function Conversation({ agent, messages, pending, partialReply, signInAvailable, busy, reconcilingApproval, onApproval, onAdd, onSignIn }) {
   const container = useRef(null);
   const followingBottom = useRef(true);
   const showAdd = !agent && onAdd;
-  const visibleMessages = pending ? [...messages, { role: 'user', text: pending }] : messages;
-  if (pending && partialReply) visibleMessages.push({ role: 'assistant', text: partialReply, streaming: true });
+  const approval = agent?.approval;
+  const pendingMessage = pending?.message;
+  const visibleMessages = pendingMessage || partialReply ? [...messages] : messages;
+  if (pendingMessage) visibleMessages.push({ role: 'user', text: pendingMessage });
+  if (partialReply) visibleMessages.push({ role: 'assistant', text: partialReply, streaming: true });
   useLayoutEffect(() => {
     followingBottom.current = true;
   }, [agent?.id]);
@@ -16,7 +20,7 @@ export function Conversation({ agent, messages, pending, partialReply, signInAva
   }, [pending]);
   useLayoutEffect(() => {
     if (followingBottom.current) container.current.scrollTop = container.current.scrollHeight;
-  }, [agent?.id, messages, pending, partialReply]);
+  }, [agent?.id, messages, pending, partialReply, approval]);
 
   function handleScroll(event) {
     const { scrollHeight, clientHeight, scrollTop } = event.currentTarget;
@@ -49,7 +53,8 @@ export function Conversation({ agent, messages, pending, partialReply, signInAva
                 {role === 'user' ? <p>{text}</p> : text && <AgentReply text={text} />}
                 {role === 'assistant' && consentLinks?.length > 0 && (
                   <div className="reply-consent">
-                    <p>Authorize access, then resend your message to continue.</p>
+                    <p>{approval && index === messages.length - 1 ? 'Authorize access before submitting tool decisions.'
+                      : 'Authorize access, then resend your message to continue.'}</p>
                     <ul>
                       {consentLinks.map((link, linkIndex) => (
                         <li key={link}>
@@ -67,11 +72,20 @@ export function Conversation({ agent, messages, pending, partialReply, signInAva
                     <ToolCallList tools={tools} />
                   </details>
                 )}
+                {role === 'assistant' && index === messages.length - 1 && approval && (
+                  <>
+                    {approval.failure && !busy && <p className="error" role="alert">{approval.failure}</p>}
+                    {approval.status !== 'uncertain' && (
+                      <ApprovalForm key={approval.id} requests={approval.requests}
+                        busy={busy || approval.status === 'submitting'} onSubmit={onApproval} />
+                    )}
+                  </>
+                )}
               </div>
             </article>
           ))}
         </div>
-        {pending && <p className="pending" role="status">The agent is responding…</p>}
+        {(pending || reconcilingApproval) && <p className="pending" role="status">The agent is responding…</p>}
       </div>
     </div>
   );

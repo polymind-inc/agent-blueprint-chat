@@ -87,7 +87,10 @@ test('Responses tool calls appear in chat and debug without exposing arguments, 
       { type: 'reasoning', summary: ['private-reasoning'] },
       { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Public reply' }] },
     ];
-    if (input === 'tool only') output.pop();
+    if (input === 'tool only') {
+      output.splice(-3, 1);
+      output.pop();
+    }
     return Response.json({ id: 'responses_tool_test', status: input === 'failed response' ? 'failed' : 'completed', output });
   });
   const request = start(mock.fetcher, undefined, entra.clientId, undefined, secret)();
@@ -108,6 +111,7 @@ test('Responses tool calls appear in chat and debug without exposing arguments, 
     { type: 'mcp_approval_request', name: 'write_file', status: 'approval-required', itemId: 'approval_1', resultIncluded: false },
   ]);
   assert.doesNotMatch(JSON.stringify(first), /private-|token-api:\/\//);
+  await request('/api/reset', { agentId: agent.id });
   await request('/api/debug', { agentId: agent.id, enabled: true });
   const second = await send('tool only');
   assert.match(second.data.messages.at(-1).text, /tool activity without a text reply/);

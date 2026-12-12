@@ -4,7 +4,7 @@ import { eventStreamType } from '../event-stream.js';
 import { appName } from '../name.js';
 import { startDebugRun } from './debug.js';
 import { createEntraClient, normalizeClientId, normalizeTenantId } from './entra.js';
-import { invokeAgent, normalizeAgent } from './foundry.js';
+import { ApprovalRejection, invokeAgent, normalizeAgent } from './foundry.js';
 import { logServerError, privateHeaders, readJson, RequestError } from './http.js';
 import { loadAgentRegistry } from './registry.js';
 
@@ -17,13 +17,23 @@ const emptyThread = () => ({ messages: [] });
 const sessionCookiePattern = new RegExp(`(?:^|; *)${cookieName}=([A-Za-z0-9_-]{43})(?:;|$)`);
 const sessionCookie = req => sessionCookiePattern.exec(req.headers.get('cookie') ?? '')?.[1];
 
+function approvalState(thread) {
+  const approval = thread?.approval;
+  if (!approval) return null;
+  return {
+    id: approval.id, status: approval.status, failure: approval.failure,
+    requests: approval.requests.map(({ name, serverLabel }) => ({ name, serverLabel })),
+  };
+}
+
 function agentState({ id, name, protocol, endpointUrl, scope }, thread, signedIn) {
   return { id, name, protocol, endpointUrl, scope, singleTurn: thread?.singleTurn ?? false,
     connected: signedIn, messages: thread?.messages ?? [], draft: thread?.draft,
+    approval: approvalState(thread),
     debugEnabled: thread?.debugEnabled ?? false, debugRuns: thread?.debugRuns ?? [] };
 }
 
-const mutations = new Set(['agents', 'agents/update', 'agents/delete', 'login', 'logout', 'reset', 'chat', 'debug']);
+const mutations = new Set(['agents', 'agents/update', 'agents/delete', 'login', 'logout', 'reset', 'chat', 'approval', 'debug']);
 
 async function waitFor(promise, signal) {
   if (!signal) return promise;
@@ -38,22 +48,41 @@ async function waitFor(promise, signal) {
   }
 }
 
-function streamChat(request, headers, run) {
+function streamChat(request, headers, run, deciding) {
   const encoder = new TextEncoder();
   const disconnect = new AbortController();
   const signal = AbortSignal.any([request.signal, disconnect.signal]);
   let demand = Promise.withResolvers();
   async function produce(controller) {
+    let previewDropped = false;
+    const enqueue = event => controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
     const send = async (event, writeSignal = signal) => {
       await waitFor(demand.promise, writeSignal);
       writeSignal.throwIfAborted();
       demand = Promise.withResolvers();
-      controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+      enqueue(event);
     };
     try {
-      const response = await run((delta, output, content, upstreamSignal) =>
-        send({ type: 'text', delta, output, content }, upstreamSignal), signal);
-      if (!signal.aborted) await send({ type: 'result', status: response.status, result: await response.json() });
+      const response = await run(async (delta, output, content, upstreamSignal) => {
+        const event = { type: 'text', delta, output, content };
+        if (deciding) {
+          // Keep reading Foundry even if the browser stalls. The final result contains the full reply.
+          if (signal.aborted || previewDropped) return;
+          previewDropped = controller.desiredSize <= 0 || delta.length > 8192;
+          if (!previewDropped) enqueue(event);
+          return;
+        }
+        try {
+          await send(event, AbortSignal.any([signal, upstreamSignal]));
+        } catch (error) {
+          if (!signal.aborted) throw error;
+        }
+      }, signal);
+      if (!signal.aborted) {
+        const event = { type: 'result', status: response.status, result: await response.json() };
+        if (!deciding) await send(event);
+        else if (!signal.aborted) enqueue(event);
+      }
     } catch (error) {
       if (!signal.aborted) {
         controller.error(error);
@@ -67,7 +96,7 @@ function streamChat(request, headers, run) {
     start(controller) { void produce(controller); },
     pull() { demand.resolve(); },
     cancel() { disconnect.abort(); },
-  }, { highWaterMark: 0 });
+  }, { highWaterMark: deciding ? 8 : 0 });
   const streamHeaders = new Headers(headers);
   streamHeaders.set('Content-Type', `${eventStreamType}; charset=utf-8`);
   streamHeaders.set('Cache-Control', 'no-store, no-transform');
@@ -348,45 +377,78 @@ export function createChatService({
       delete thread.contextId;
       delete thread.taskId;
       delete thread.draft;
-      return json({ messages: thread.messages });
+      delete thread.approval;
+      return json({ messages: thread.messages, approval: null });
     }
 
-    const input = typeof message === 'string' ? message.trim() : '';
-    if (!input || input.length > 4000) throw new RequestError(400, 'Enter a message between 1 and 4,000 characters.');
     if (!session.identity) {
       throw new RequestError(401, `Sign in to ${appName}.`);
     }
+    const deciding = operation === 'approval';
+    const approval = thread.approval;
+    let input;
+    if (deciding) {
+      const { approvalId, decisions } = payload;
+      if (agent.protocol !== 'responses' || !approval || approval.id !== approvalId) {
+        throw new RequestError(409, 'This approval request is no longer pending.');
+      }
+      if (approval.status !== 'pending') {
+        throw new RequestError(409, 'These tool decisions have already been submitted.');
+      }
+      const { requests } = approval;
+      if (!Array.isArray(decisions) || decisions.length !== requests.length ||
+          decisions.some(decision => typeof decision !== 'boolean')) {
+        throw new RequestError(400, 'Approve or deny each requested tool call.');
+      }
+      input = requests.map(({ requestId }, index) => ({
+        type: 'mcp_approval_response', approval_request_id: requestId, approve: decisions[index],
+      }));
+    } else {
+      if (thread.approval) throw new RequestError(409, 'Resolve the pending tool approval before sending a message.');
+      input = typeof message === 'string' ? message.trim() : '';
+      if (!input || input.length > 4000) throw new RequestError(400, 'Enter a message between 1 and 4,000 characters.');
+    }
     session.threads.set(agentId, thread);
     thread.busy = true;
+    if (deciding) {
+      approval.status = 'submitting';
+      delete approval.failure;
+    }
     const privateValues = [clientSecret, cookie, session.refreshToken];
     const debug = startDebugRun(thread, agent.protocol, privateValues);
     const diagnostics = debug ? thread.debugRuns : undefined;
     async function run(onText, signal) {
+      let approvalDispatched = false;
       try {
         const accessToken = await acquireAgentToken(session, agent, thread, debug, signal);
         signal?.throwIfAborted();
         if (sessions.get(cookie) !== session) throw new RequestError(401, 'Sign in again to continue.');
         if (!accessToken) {
-          thread.draft = input;
+          if (!deciding) thread.draft = input;
           debug?.step('consent', 'interaction-required');
           debug?.finish('awaiting-consent');
           return json({ authorizeUrl: beginAuth(session, agent.id, session.identity, agent.scope, debug), debugRuns: diagnostics });
         }
         privateValues.push(accessToken, session.refreshToken);
-        const result = await invokeAgent(agent, accessToken, input, thread, fetcher, { debug, privateValues, onText, signal });
-        signal?.throwIfAborted();
+        // Finish an already submitted decision even if the browser closes the stream.
+        approvalDispatched = deciding;
+        const result = await invokeAgent(agent, accessToken, input, thread, fetcher,
+          { debug, privateValues, onText, signal: deciding ? undefined : signal });
+        if (!deciding) signal?.throwIfAborted();
         thread.responseId = result.responseId;
         thread.agentSessionId = result.agentSessionId;
         thread.contextId = result.contextId;
         thread.taskId = result.taskId;
         thread.singleTurn = result.singleTurn;
+        thread.approval = result.approvals?.length ? { id: randomId(), status: 'pending', requests: result.approvals } : undefined;
         delete thread.draft;
-        thread.messages.push({ role: 'user', text: input }, {
+        if (!deciding) thread.messages.push({ role: 'user', text: input });
+        thread.messages.push({
           role: 'assistant', text: result.text, tools: result.tools, consentLinks: result.consentLinks,
         });
         thread.messages = thread.messages.slice(-100);
-        debug?.finish(result.consentLinks ? 'awaiting-consent' : 'succeeded');
-        return json({ messages: thread.messages, singleTurn: thread.singleTurn, debugRuns: diagnostics });
+        debug?.finish(thread.approval ? 'awaiting-approval' : result.consentLinks ? 'awaiting-consent' : 'succeeded');
+        return json({ messages: thread.messages, singleTurn: thread.singleTurn, approval: approvalState(thread), debugRuns: diagnostics });
       } catch (error) {
         if (error?.status === 401) {
           delete thread.accessToken;
@@ -394,14 +456,34 @@ export function createChatService({
         }
         const timedOut = error?.name === 'TimeoutError' || error?.cause?.name === 'TimeoutError';
         debug?.finish(timedOut ? 'timeout' : 'failed');
+        // An upstream failure can arrive after a tool has run. Only retry a known admission rejection.
+        const rejected = error instanceof ApprovalRejection;
+        if (approvalDispatched && !rejected) {
+          approval.status = 'uncertain';
+          const cause = error instanceof RequestError ? error.cause : error;
+          const upstreamStatus = error instanceof RequestError && [400, 404].includes(error.status)
+            ? ` Foundry returned HTTP ${error.status}.` : '';
+          error = new RequestError(502, `Could not confirm the tool decisions. The tools may already have run.${upstreamStatus}`,
+            error?.requestId, { cause });
+        }
+        if (deciding) {
+          if (approval.status === 'uncertain') approval.failure = error.message;
+          else if (rejected) approval.failure = `${error.message} The decisions were not applied. Submit them again to retry.`;
+          else if (signal?.aborted) approval.failure = 'The decisions were not submitted. Submit them again to retry.';
+          const requestId = error?.requestId;
+          if (approval.failure && typeof requestId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(requestId) &&
+              !privateValues.some(secret => secret && requestId.includes(secret))) approval.failure += ` (${requestId})`;
+        }
         if (!signal?.aborted) return errorResponse(error, headers, diagnostics, privateValues);
+        if (approvalDispatched && error.cause) logServerError(logger, appName, error, privateValues);
       } finally {
+        if (deciding && approval.status === 'submitting') approval.status = 'pending';
         thread.busy = false;
       }
     }
     if (agent.protocol === 'responses' && req.headers.get('accept') === eventStreamType) {
-      thread.draft = input;
-      return streamChat(req, headers, run);
+      if (!deciding) thread.draft = input;
+      return streamChat(req, headers, run, deciding);
     }
     return run();
   }

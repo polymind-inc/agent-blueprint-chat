@@ -13,6 +13,7 @@ const labels = {
   running: 'Running', succeeded: 'Succeeded', failed: 'Failed', timeout: 'Timed out',
   reused: 'Reused', 'interaction-required': 'Interaction required',
   'awaiting-consent': 'Awaiting consent', 'consent-completed': 'Consent completed',
+  'awaiting-approval': 'Awaiting approval',
 };
 
 const fields = {

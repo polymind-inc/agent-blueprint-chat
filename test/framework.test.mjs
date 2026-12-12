@@ -112,3 +112,40 @@ test('server-rendered chat displays OAuth consent links with separate-tab naviga
   assert.match(html, /Authorize access/);
   assert.match(html, /resend your message/);
 });
+
+test('server-rendered chat displays one undecided choice per pending approval', async t => {
+  const vite = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
+  t.after(() => vite.close());
+  const [{ Conversation }, { createElement }, { renderToString }] = await Promise.all([
+    vite.ssrLoadModule('/app/components/Conversation.jsx'), import('react'), import('react-dom/server'),
+  ]);
+  const messages = [{ role: 'user', text: 'Use both tools' }, { role: 'assistant', text: '' }];
+  const tool = { name: 'lookup', serverLabel: 'sample-mcp' };
+  const requests = [tool, tool];
+  const agent = { approval: { id: 'pending', status: 'pending', requests } };
+  const html = renderToString(createElement(Conversation, { agent, messages }));
+  assert.match(html, /Tool approval required/);
+  assert.match(html, /<legend>Call 1 .*lookup.*sample-mcp<\/legend>/);
+  assert.match(html, /<legend>Call 2 .*lookup.*sample-mcp<\/legend>/);
+  assert.match(html, /Approving allows the tool to run/);
+  assert.match(html, /Check action details in your MCP environment/);
+  assert.equal(html.match(/type="radio"/g)?.length, 4);
+  assert.doesNotMatch(html, /checked=/);
+  assert.match(html, /<button[^>]*disabled=""[^>]*>Submit decisions<\/button>/);
+  assert.doesNotMatch(html, /<input[^>]*disabled=/);
+  agent.approval.status = 'submitting';
+  const submitting = renderToString(createElement(Conversation, { agent, messages, reconcilingApproval: true }));
+  assert.equal(submitting.match(/<fieldset disabled=""/g)?.length, 2);
+  assert.match(submitting, /The agent is responding/);
+  agent.approval.status = 'pending';
+  agent.approval.failure = 'The decisions were not applied. Submit them again to retry.';
+  const retry = renderToString(createElement(Conversation, { agent, messages }));
+  assert.match(retry, /role="alert">The decisions were not applied. Submit them again to retry./);
+  assert.doesNotMatch(retry, /<fieldset disabled=/);
+  agent.approval.status = 'uncertain';
+  agent.approval.failure = 'Could not confirm the tool decisions. The tools may already have run.';
+  const uncertain = renderToString(createElement(Conversation, { agent, messages }));
+  assert.match(uncertain, /The tools may already have run/);
+  assert.doesNotMatch(uncertain, /type="radio"/);
+  assert.doesNotMatch(renderToString(createElement(Conversation, { messages })), /Tool approval required/);
+});

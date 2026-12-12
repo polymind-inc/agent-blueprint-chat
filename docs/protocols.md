@@ -15,5 +15,15 @@ Use the next outbound request and the session state endpoint to verify transitio
 | A2A Hosted rejects context as unsupported | Retry once without context and use single-turn mode. |
 
 Run both protocols when changing shared state. Never automatically replay a side-effecting
-decision whose execution is uncertain. For future approval flows, test reloads, duplicate
-submissions and partial final output before enabling retries.
+decision whose execution is uncertain.
+
+## MCP approvals
+
+Merge streamed approvals with final output by ID and output position. Use the same
+order for tool activity, approval choices and the decisions submitted to Foundry.
+Resolve decisions to original request IDs on the server. Reloading during submission must leave
+the controls disabled until the server records the outcome.
+
+Only a confirmed deployment or endpoint rejection allows another attempt after
+dispatch. Generic validation errors may come from an agent after a tool ran. Mark
+these outcomes uncertain, block resubmission and let the user start a new chat.

@@ -116,6 +116,21 @@ function upstreamErrorDetail(result, plainText, accessToken) {
   return [code && `(${code.replaceAll(accessToken, '[redacted]')})`, safeDetail].filter(Boolean).join(' ');
 }
 
+export class ApprovalRejection extends RequestError {}
+
+function approvalHttpError(status, result, requestId) {
+  const code = result?.error?.code ?? result?.code;
+  // Generic validation errors can come from a hosted agent after a tool ran.
+  if (status === 400 && code === 'agent_version_failed') {
+    return new ApprovalRejection(400, 'Foundry cannot invoke this agent version because its deployment failed.', requestId);
+  }
+  if (status === 404 && typeof code === 'string' &&
+      ['agentnotfound', 'agentendpointnotfound'].includes(code.toLowerCase().replaceAll('_', ''))) {
+    return new ApprovalRejection(404, 'Foundry could not find the agent endpoint. Check the URL and enabled protocols.', requestId);
+  }
+  return new RequestError(status, `The Responses API returned HTTP ${status} for the approval request.`, requestId);
+}
+
 async function postToAgent(agent, accessToken, body, fetcher, debug, stage = 'foundry-request', { onText, signal } = {}) {
   const headers = { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' };
   if (agent.protocol === 'a2a') headers['A2A-Version'] = '1.0';
@@ -130,6 +145,11 @@ async function postToAgent(agent, accessToken, body, fetcher, debug, stage = 'fo
     signal: upstreamSignal,
   }, stage, debug);
   if (!response.ok) {
+    if (body.input?.[0]?.type === 'mcp_approval_response' && [400, 404].includes(response.status)) {
+      const { result } = await readErrorResponse(response);
+      debug?.step('response', 'failed', { code: result?.error?.code ?? result?.code });
+      throw approvalHttpError(response.status, result, requestId);
+    }
     if (response.status === 400) {
       const { result, plainText } = await readErrorResponse(response);
       if (agent.protocol === 'a2a' && result?.jsonrpc === '2.0' && result.id === body.id && result.error) {
@@ -160,11 +180,11 @@ async function postToAgent(agent, accessToken, body, fetcher, debug, stage = 'fo
   }
 
   try {
-    const { result, consentItems } = onText && isEventStream(response)
+    const { result, interactionItems } = onText && isEventStream(response)
       ? await readResponsesStream(response.body, onText, requestId, accessToken, upstreamSignal)
       : { result: await response.json() };
     const agentSessionId = response.headers.get('x-agent-session-id');
-    return { result, requestId, consentItems, agentSessionId };
+    return { result, requestId, interactionItems, agentSessionId };
   } catch (error) {
     debug?.step('response', error?.name === 'TimeoutError' ? 'timeout' : 'failed', {
       code: error instanceof RequestError ? error.code : error?.name === 'SyntaxError' ? 'InvalidJson' : undefined,
@@ -174,20 +194,24 @@ async function postToAgent(agent, accessToken, body, fetcher, debug, stage = 'fo
 }
 
 async function readResponsesStream(body, onText, requestId, accessToken, signal) {
-  const consentItems = new Map();
+  const interactionItems = new Map();
   for await (const data of readEventData(body)) {
     if (data === '[DONE]') break;
     const event = JSON.parse(data);
     if (event?.type === 'response.completed' || event?.type === 'response.failed' || event?.type === 'response.incomplete') {
-      return { result: event.response, consentItems: [...consentItems.values()] };
+      return { result: event.response, interactionItems: [...interactionItems.values()] };
     }
     if (event?.type === 'error') {
       const detail = upstreamErrorDetail(event, undefined, accessToken);
       const message = ['Responses API returned a stream error.', detail].filter(Boolean).join(' ');
       throw Object.assign(new RequestError(502, message, requestId), { code: event.error?.code ?? event.code });
     }
-    if (event?.type === 'response.output_item.done' && event.item?.type === 'oauth_consent_request') {
-      consentItems.set(event.item.id ?? event.output_index, event.item);
+    if (event?.type === 'response.output_item.done' &&
+        ['oauth_consent_request', 'mcp_approval_request'].includes(event.item?.type)) {
+      const key = event.item.id ?? event.output_index;
+      const outputIndex = Number.isInteger(event.output_index) && event.output_index >= 0
+        ? event.output_index : interactionItems.get(key)?.outputIndex;
+      interactionItems.set(key, { item: event.item, outputIndex });
     }
     if ((event?.type === 'response.output_text.delta' || event?.type === 'response.refusal.delta') &&
         typeof event.delta === 'string' && event.delta) {
@@ -227,6 +251,48 @@ function responseConsentLinks(items, privateValues) {
   return [...links];
 }
 
+function isApprovalRequest(item) {
+  return item?.type === 'mcp_approval_request' && typeof item.id === 'string' && item.id !== '';
+}
+
+function mergeApprovalOutput(output, streamedItems) {
+  const final = [];
+  const positions = new Map();
+  for (const item of output) {
+    if (isApprovalRequest(item)) {
+      if (positions.has(item.id)) continue;
+      positions.set(item.id, final.length);
+    }
+    final.push(item);
+  }
+
+  const streamed = streamedItems.filter(({ item }) => isApprovalRequest(item))
+    .sort((a, b) => (a.outputIndex ?? Infinity) - (b.outputIndex ?? Infinity));
+  const merged = [];
+  let cursor = 0;
+  let pending = [];
+  // A shared ID bounds the insertion point even when the final output is compacted.
+  function flush(end) {
+    for (const { item, outputIndex } of pending) {
+      while (cursor < end && merged.length < (outputIndex ?? Infinity)) merged.push(final[cursor++]);
+      merged.push(item);
+    }
+    pending = [];
+    while (cursor < end) merged.push(final[cursor++]);
+  }
+
+  for (const entry of streamed) {
+    const position = positions.get(entry.item.id);
+    if (position === undefined) pending.push(entry);
+    else if (position >= cursor) {
+      flush(position);
+      merged.push(final[cursor++]);
+    }
+  }
+  flush(final.length);
+  return merged;
+}
+
 export async function invokeAgent(agent, accessToken, input, thread, fetcher = fetch,
   { debug, privateValues = [accessToken], onText, signal } = {}) {
   if (agent.protocol === 'a2a') return invokeA2A(agent, accessToken, input, thread, fetcher, debug);
@@ -234,15 +300,23 @@ export async function invokeAgent(agent, accessToken, input, thread, fetcher = f
   const body = { input, stream: Boolean(onText), store: true };
   if (thread.responseId) body.previous_response_id = thread.responseId;
   if (thread.agentSessionId) body.agent_session_id = thread.agentSessionId;
-  const { result, requestId, consentItems = [], agentSessionId } = await postToAgent(
+  const { result, requestId, interactionItems = [], agentSessionId } = await postToAgent(
     agent, accessToken, body, fetcher, debug, undefined, { onText, signal });
   const output = Array.isArray(result?.output) ? result.output : [];
-  const tools = collectResponseTools(output, privateValues);
   const hasResponseId = typeof result?.id === 'string' && Boolean(result.id);
   const completed = hasResponseId && result.status === 'completed';
-  const requests = [...output.filter(item => item?.type === 'oauth_consent_request'), ...consentItems];
-  const consentLinks = hasResponseId && (completed || result.status === 'incomplete')
-    ? responseConsentLinks(requests, privateValues) : [];
+  const hasInteractions = hasResponseId && (completed || result.status === 'incomplete');
+  const finalItems = hasInteractions ? output : [];
+  const streamedItems = hasInteractions ? interactionItems : [];
+  const requests = [...finalItems, ...streamedItems.map(({ item }) => item)]
+    .filter(item => item?.type === 'oauth_consent_request');
+  const consentLinks = responseConsentLinks(requests, privateValues);
+  const merged = mergeApprovalOutput(output, streamedItems);
+  const approvals = (hasInteractions ? merged.filter(isApprovalRequest) : []).map(item => {
+    const [{ name, serverLabel }] = collectResponseTools([item], privateValues);
+    return { requestId: item.id, name, serverLabel };
+  });
+  const tools = collectResponseTools(merged, privateValues);
   const text = output
     .filter(item => item?.type === 'message' && item.role === 'assistant')
     .flatMap(item => item.content ?? [])
@@ -250,7 +324,9 @@ export async function invokeAgent(agent, accessToken, input, thread, fetcher = f
     .filter(Boolean)
     .join('\n');
   const consentOnly = requests.length > 0 && !text.trim() && !tools.length;
-  const outcome = consentLinks.length ? 'awaiting-consent' : completed && !consentOnly ? 'succeeded' : 'failed';
+  let outcome = completed && !consentOnly ? 'succeeded' : 'failed';
+  if (consentLinks.length) outcome = 'awaiting-consent';
+  if (approvals.length) outcome = 'awaiting-approval';
   debug?.step('response', outcome, {
     responseId: result?.id, responseStatus: result?.status, usage: result?.usage, code: result?.error?.code, tools,
   });
@@ -259,9 +335,10 @@ export async function invokeAgent(agent, accessToken, input, thread, fetcher = f
   }
   const fallback = tools.length ? 'The agent returned tool activity without a text reply.' : 'The agent did not return any text.';
   return {
-    text: text || (consentLinks.length ? '' : fallback),
+    text: text || (consentLinks.length || approvals.length ? '' : fallback),
     tools: tools.length ? tools : undefined,
     consentLinks: consentLinks.length ? consentLinks : undefined,
+    approvals,
     responseId: result.id,
     agentSessionId: agentSessionId || result.agent_session_id || thread.agentSessionId,
   };

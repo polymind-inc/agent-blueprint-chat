@@ -31,9 +31,10 @@ test('production chat with mocked Entra and Foundry', { timeout: 60000 }, async 
 
   // The built server captures fetch when its runtime module is initialized.
   const responses = [];
-  const mock = mockEntra(() => {
+  const mock = mockEntra((_url, options) => {
     assert.ok(responses.length, 'Unexpected Foundry request');
-    return responses.shift();
+    const next = responses.shift();
+    return typeof next === 'function' ? next(JSON.parse(options.body)) : next;
   });
   t.mock.method(globalThis, 'fetch', mock.fetcher);
   const { createRequestHandler } = await import('@react-router/express');
@@ -44,6 +45,7 @@ test('production chat with mocked Entra and Foundry', { timeout: 60000 }, async 
   const browser = await chromium.launch();
   t.after(() => browser.close());
   async function openChat(subtest) {
+    subtest.after(() => { responses.length = 0; });
     const context = await browser.newContext({ baseURL: origin, viewport: { width: 1440, height: 800 } });
     subtest.after(() => context.close());
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
@@ -99,6 +101,44 @@ test('production chat with mocked Entra and Foundry', { timeout: 60000 }, async 
     await page.reload();
     assert.equal(await input.inputValue(), 'Resume this');
     assert.equal(await page.getByRole('article').count(), 0);
+  });
+
+  await t.test('approval decisions match tool order and cannot be repeated after reload', async subtest => {
+    const { page, input } = await openChat(subtest);
+    const first = { type: 'mcp_approval_request', name: 'lookup', id: 'first' };
+    const second = { ...first, id: 'second' };
+    const submitted = Promise.withResolvers();
+    const continuation = Promise.withResolvers();
+    responses.push(foundryResponse({ id: 'pending', status: 'incomplete', output: [second] }, {
+      stream: true, events: [{ type: 'response.output_item.done', output_index: 0, item: first }],
+    }), body => {
+      submitted.resolve(body.input);
+      return continuation.promise;
+    });
+    await input.fill('Use tools');
+    await input.press('Enter');
+    const submit = page.getByRole('button', { name: 'Submit decisions' });
+    await submit.waitFor();
+    await page.reload();
+    await page.getByText('Tool activity (2)').click();
+    assert.deepEqual(await page.locator('.tool-calls dt:text-is("Item ID") + dd').allTextContents(), ['first', 'second']);
+    await page.getByRole('radio', { name: 'Approve' }).first().check();
+    assert.ok(await submit.isDisabled());
+    await page.getByRole('radio', { name: 'Deny' }).last().check();
+    await submit.click();
+    try {
+      assert.deepEqual(await submitted.promise, [
+        { type: 'mcp_approval_response', approval_request_id: 'first', approve: true },
+        { type: 'mcp_approval_response', approval_request_id: 'second', approve: false },
+      ]);
+      await page.reload();
+      assert.ok(await submit.isDisabled());
+    } finally {
+      continuation.resolve(Response.json({ error: { code: 'invalid_type' } }, { status: 400 }));
+    }
+    await page.getByText(/tools may already have run/i).waitFor();
+    assert.equal(await submit.count(), 0);
+    assert.ok(await input.isDisabled());
   });
 
   await t.test('consent links survive reload and stay out of copied diagnostics', async subtest => {
