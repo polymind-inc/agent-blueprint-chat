@@ -13,13 +13,14 @@ export function mockEntra(invoke, refresh) {
   const tokenCalls = [];
   const accessToken = value => ({ access_token: value, token_type: 'Bearer', expires_in: 3600 });
   async function fetcher(url, options) {
-    if (url.endsWith('/discovery/v2.0/keys')) {
-      const directory = new URL(url).pathname.split('/')[1];
+    const endpoint = new URL(url);
+    if (endpoint.origin !== microsoft) return invoke(url, options);
+    if (endpoint.pathname.endsWith('/discovery/v2.0/keys')) {
+      const directory = endpoint.pathname.split('/')[1];
       assert.ok(['organizations', entra.tenantId].includes(directory));
       const issuer = `${microsoft}/${directory === 'organizations' ? '{tenantid}' : directory}/v2.0`;
       return Response.json({ keys: [{ ...keys.publicKey.export({ format: 'jwk' }), kid: 'test', use: 'sig', issuer }] });
     }
-    if (!url.startsWith(microsoft)) return invoke(url, options);
     const body = options.body;
     const scope = body.get('scope');
     tokenCalls.push({ url, body });

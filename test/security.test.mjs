@@ -4,6 +4,14 @@ import { invokeAgent, normalizeAgent } from '../app/.server/foundry.js';
 import { addAgent, recordingLogger, responsesRegistration, start } from './helpers/chat.mjs';
 import { entra, mockEntra, signIn } from './helpers/entra.mjs';
 
+test('mock Entra handles discovery and token requests only on its own origin', async () => {
+  const mock = mockEntra(() => new Response(null, { status: 404 }));
+  for (const path of ['/organizations/discovery/v2.0/keys', '/organizations/oauth2/v2.0/token']) {
+    const response = await mock.fetcher('https://login.microsoftonline.com.example.test' + path);
+    assert.equal(response.status, 404);
+  }
+});
+
 test('debug captures safe metadata only when enabled and retains the latest 20 runs per agent and session', async () => {
   const registration = responsesRegistration('debug-agent');
   const secret = 'not-for-diagnostics';
