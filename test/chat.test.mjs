@@ -351,6 +351,35 @@ test('Responses OAuth consent links survive streaming and allow a follow-up usin
   assert.deepEqual(json.data.messages.at(-1).consentLinks, [link, secondLink]);
 });
 
+test('Responses MCP approvals merge stream-only calls without reordering final calls', async () => {
+  const requests = Object.fromEntries(['A', 'B', 'C', 'D', 'E'].map(id => [id, {
+    type: 'mcp_approval_request', id, name: 'lookup', server_label: 'sample-mcp',
+  }]));
+  const cases = [
+    { final: ['A', 'B'], streamed: [['A', 5]], expected: ['A', 'B'] },
+    { final: ['B'], streamed: [['B', 6], ['A', 5]], expected: ['A', 'B'] },
+    { final: ['A', 'B'], streamed: [['C', 5], ['B', 6]], expected: ['A', 'C', 'B'] },
+    { final: ['B', 'D'], streamed: [['E', 9], ['C', 7], ['D', 8], ['A', 5], ['B', 6]],
+      expected: ['A', 'B', 'C', 'D', 'E'] },
+    { final: ['A', 'B'], streamed: [['D', 8], ['C', 7]], expected: ['A', 'B', 'C', 'D'] },
+  ];
+  for (const { final, streamed, expected } of cases) {
+    const events = streamed.map(([id, output_index]) => ({
+      type: 'response.output_item.done', output_index, item: requests[id],
+    }));
+    events.push({
+      type: 'response.incomplete',
+      response: { id: 'pending-response', status: 'incomplete', output: final.map(id => requests[id]) },
+    });
+    const fetcher = async () => new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), {
+      headers: { 'content-type': eventStreamType },
+    });
+    const result = await invokeAgent({ protocol: 'responses', endpointUrl: 'https://example.com/responses' },
+      'sample-access-token', 'hello', {}, fetcher, { onText() {} });
+    assert.deepEqual(result.approvals.map(approval => approval.requestId), expected);
+  }
+});
+
 test('Responses MCP approvals resume the pending response with one decision per call', async () => {
   const firstPath = 'docs/ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-overview.md';
   const first = { type: 'mcp_approval_request', id: 'approval-1', name: 'lookup', server_label: 'sample-mcp',

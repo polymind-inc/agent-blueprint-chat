@@ -241,6 +241,38 @@ function responseConsentLinks(items, privateValues) {
   return [...links];
 }
 
+function isApprovalRequest(item) {
+  return item?.type === 'mcp_approval_request' && typeof item.id === 'string' && item.id !== '';
+}
+
+function mergeApprovalRequests(finalItems, streamedItems) {
+  const finalApprovals = [];
+  const finalPositions = new Map();
+  for (const item of finalItems) {
+    if (!isApprovalRequest(item) || finalPositions.has(item.id)) continue;
+    finalPositions.set(item.id, finalApprovals.length);
+    finalApprovals.push(item);
+  }
+
+  const streamedApprovals = streamedItems.filter(({ item }) => isApprovalRequest(item))
+    .sort((a, b) => (a.outputIndex ?? Number.MAX_VALUE) - (b.outputIndex ?? Number.MAX_VALUE));
+  const merged = [];
+  let pending = [];
+  let nextFinal = 0;
+  // The final list can be compacted. Use shared IDs to place stream-only calls.
+  for (const { item } of streamedApprovals) {
+    const position = finalPositions.get(item.id);
+    if (position === undefined) {
+      pending.push(item);
+    } else if (position >= nextFinal) {
+      merged.push(...finalApprovals.slice(nextFinal, position), ...pending, finalApprovals[position]);
+      pending = [];
+      nextFinal = position + 1;
+    }
+  }
+  return merged.concat(finalApprovals.slice(nextFinal), pending);
+}
+
 export async function invokeAgent(agent, accessToken, input, thread, fetcher = fetch,
   { debug, privateValues = [accessToken], onText, signal } = {}) {
   if (agent.protocol === 'a2a') return invokeA2A(agent, accessToken, input, thread, fetcher, debug);
@@ -257,16 +289,7 @@ export async function invokeAgent(agent, accessToken, input, thread, fetcher = f
   const finalItems = hasInteractions ? output : [];
   const streamedItems = hasInteractions ? interactionItems : [];
   const consentLinks = responseConsentLinks([...finalItems, ...streamedItems.map(({ item }) => item)], privateValues);
-  const approvalItems = new Map();
-  for (const { item, outputIndex } of [...finalItems.map((item, outputIndex) => ({ item, outputIndex })), ...streamedItems]) {
-    if (item?.type !== 'mcp_approval_request' || typeof item.id !== 'string' || !item.id) continue;
-    const previous = approvalItems.get(item.id);
-    approvalItems.set(item.id, { item: previous?.item ?? item, outputIndex: outputIndex ?? previous?.outputIndex });
-  }
-  // A compact final output can repeat a streamed item at a different array index.
-  const orderedApprovals = [...approvalItems.values()]
-    .sort((a, b) => (a.outputIndex ?? Infinity) - (b.outputIndex ?? Infinity))
-    .map(({ item }) => item);
+  const orderedApprovals = mergeApprovalRequests(finalItems, streamedItems);
   const approvals = orderedApprovals.map(item => {
     const [{ name, serverLabel }] = collectResponseTools([item], privateValues);
     return { requestId: item.id, name, serverLabel };
