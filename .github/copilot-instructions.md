@@ -1,0 +1,1 @@
+Follow [AGENTS.md](../AGENTS.md) for repository conventions and [docs/testing.md](../docs/testing.md) for verification. Review protocol changes against [docs/protocols.md](../docs/protocols.md) and check each output surface against [docs/security.md](../docs/security.md).

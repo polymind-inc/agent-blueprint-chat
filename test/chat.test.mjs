@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,14 +9,9 @@ import { startDebugRun } from '../app/.server/debug.js';
 import { invokeAgent, normalizeAgent } from '../app/.server/foundry.js';
 import { requestApi } from '../app/client.js';
 import { eventStreamType, readEventData } from '../app/event-stream.js';
-
-const origin = 'http://localhost:4317';
-const entra = {
-  tenantId: '11111111-1111-1111-1111-111111111111',
-  clientId: '22222222-2222-2222-2222-222222222222',
-};
-const keys = generateKeyPairSync('rsa', { modulusLength: 2048 });
-const microsoft = 'https://login.microsoftonline.com';
+import { addAgent, origin, recordingLogger, responsesChat, responsesRegistration, start } from './helpers/chat.mjs';
+import { entra, mockEntra, signIn } from './helpers/entra.mjs';
+import { foundryResponse } from './helpers/foundry.mjs';
 
 test('Foundry HTTP 400 preserves the protocol, service error detail and original request ID', async () => {
   const base = 'https://example.services.ai.azure.com/api/projects/project/agents/test/endpoint/protocols';
@@ -67,77 +62,6 @@ test('A2A HTTP 403 checks the v1.0 Agent Card with the same token and preserves 
     ]);
   }
 });
-
-function mockEntra(invoke, refresh) {
-  const grants = new Map();
-  const tokenCalls = [];
-  const accessToken = value => ({ access_token: value, token_type: 'Bearer', expires_in: 3600 });
-  async function fetcher(url, options) {
-    if (url.endsWith('/discovery/v2.0/keys')) {
-      const directory = new URL(url).pathname.split('/')[1];
-      assert.ok(['organizations', entra.tenantId].includes(directory));
-      const issuer = `${microsoft}/${directory === 'organizations' ? '{tenantid}' : directory}/v2.0`;
-      return Response.json({ keys: [{ ...keys.publicKey.export({ format: 'jwk' }), kid: 'test', use: 'sig', issuer }] });
-    }
-    if (!url.startsWith(microsoft)) return invoke(url, options);
-    const body = options.body;
-    const scope = body.get('scope');
-    tokenCalls.push({ url, body });
-    if (body.get('grant_type') === 'refresh_token') {
-      assert.equal(url, `${microsoft}/${entra.tenantId}/oauth2/v2.0/token`);
-      assert.equal(body.get('refresh_token'), 'refresh');
-      return refresh?.(scope) ?? Response.json(accessToken(`token-${scope}`));
-    }
-    const grant = grants.get(body.get('code'));
-    assert.ok(grant);
-    assert.equal(url, grant.url.href.split('?')[0].replace(/authorize$/, 'token'));
-    assert.equal(scope, grant.url.searchParams.get('scope'));
-    assert.equal(createHash('sha256').update(body.get('code_verifier')).digest('base64url'), grant.url.searchParams.get('code_challenge'));
-    const now = Math.floor(Date.now() / 1000);
-    const jwt = [{ alg: 'RS256', kid: 'test' }, {
-      iss: `${microsoft}/${grant.tenantId}/v2.0`, tid: grant.tenantId, sub: grant.subject, name: 'Test User',
-      aud: body.get('client_id'), nonce: grant.url.searchParams.get('nonce'), iat: now, exp: now + 3600,
-    }].map(value => Buffer.from(JSON.stringify(value)).toString('base64url')).join('.');
-    const signature = grant.forged ? 'bad-signature' : sign('RSA-SHA256', Buffer.from(jwt), keys.privateKey).toString('base64url');
-    return Response.json({ ...accessToken(`consent-${scope.split(' ')[0]}`), refresh_token: 'refresh', id_token: `${jwt}.${signature}` });
-  }
-  function callback(authorizeUrl, subject = 'test-user', forged = false, tenantId = entra.tenantId) {
-    const url = new URL(authorizeUrl);
-    const code = randomUUID();
-    grants.set(code, { url, subject, forged, tenantId });
-    return `/auth/callback?code=${code}&state=${url.searchParams.get('state')}`;
-  }
-  return { fetcher, callback, tokenCalls };
-}
-
-async function signIn(request, mock, agentId) {
-  const { data } = await request('/api/login', { agentId });
-  const auth = new URL(data.authorizeUrl);
-  assert.equal(auth.pathname, '/organizations/oauth2/v2.0/authorize');
-  assert.equal(auth.searchParams.get('scope'), 'openid profile offline_access');
-  const result = await request(mock.callback(auth));
-  assert.equal(result.response.headers.get('location'), `/?agent=${agentId ?? ''}`);
-}
-
-function start(fetcher, registryPath, clientId, tenantId, clientSecret, logger, appOrigin = origin) {
-  const chat = createChatService({ fetcher, registryPath, clientId, tenantId, clientSecret, logger, origin: appOrigin });
-  return () => {
-    let cookie;
-    return async (path, payload, requestOrigin = appOrigin, accept) => {
-      const headers = {};
-      if (cookie) headers.cookie = cookie;
-      if (payload) Object.assign(headers, { origin: requestOrigin, 'content-type': 'application/json' });
-      if (accept) headers.accept = accept;
-      const operation = path.startsWith('/auth/callback') ? 'callback' : path.slice('/api/'.length);
-      const request = new Request(`${appOrigin}${path}`, { method: payload ? 'POST' : 'GET', headers, body: JSON.stringify(payload) });
-      const response = await chat(request, operation);
-      cookie = response.headers.get('set-cookie')?.split(';')[0] ?? cookie;
-      if (response.headers.get('content-type')?.startsWith(eventStreamType)) return { response };
-      const data = response.headers.get('content-type')?.includes('application/json') ? await response.json() : await response.text();
-      return { response, data };
-    };
-  };
-}
 
 test('Responses chat displays deltas before completion and commits only completed turns', { timeout: 5000 }, async t => {
   const encoder = new TextEncoder();
@@ -287,70 +211,6 @@ test('Cancelling during an Entra refresh releases the thread and lets a retry re
   assert.equal(mock.tokenCalls.filter(({ body }) => body.get('grant_type') === 'refresh_token').length, 1);
 });
 
-test('Responses OAuth consent links survive streaming and allow a follow-up using the consent response ID', async () => {
-  const link = 'https://consent.example.com/login?ticket=test%2Bconsent&source=tool';
-  const secondLink = 'https://consent.example.com/another';
-  const item = { type: 'oauth_consent_request', id: 'consent-1', consent_link: link, created_by: { raw: 'private-data' } };
-  const mock = mockEntra((_url, options) => {
-    const body = JSON.parse(options.body);
-    if (body.previous_response_id) {
-      assert.equal(body.previous_response_id, 'response-consent');
-      assert.equal(body.agent_session_id, 'session-consent');
-      assert.equal(body.input, 'Use the tool');
-      return Response.json({ id: 'response-done', status: 'completed', output: [] });
-    }
-    const output = [
-      { ...item, consent_link: 'javascript:alert(1)' },
-      { ...item, consent_link: 'http://consent.example.com' },
-      { ...item, consent_link: 'https://user:secret@consent.example.com' },
-      { ...item, consent_link: `https://consent.example.com/${options.headers.authorization.slice(7)}` },
-      { ...item, id: 'consent-2', consent_link: secondLink },
-    ];
-    const result = { id: 'response-consent', agent_session_id: 'session-consent', status: 'incomplete', output };
-    if (body.input === 'Invalid consent') return Response.json({ ...result, output: output.slice(0, -1) });
-    if (!body.stream) return Response.json({ ...result, output: [item, ...output] });
-    const events = [
-      { type: 'response.output_item.done', output_index: 0, item },
-      { type: 'response.output_item.done', output_index: 1, item: output.at(-1) },
-      { type: 'response.incomplete', response: result },
-    ];
-    return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), {
-      headers: { 'content-type': eventStreamType },
-    });
-  });
-  const request = start(mock.fetcher, undefined, entra.clientId)();
-  await request('/api/state');
-  const agent = await addAgent(request, responsesRegistration('oauth-agent'));
-  await signIn(request, mock, agent.id);
-  await request('/api/debug', { agentId: agent.id, enabled: true });
-  const message = { agentId: agent.id, message: 'Use the tool' };
-
-  const { response } = await request('/api/chat', message, origin, eventStreamType);
-  let streamed;
-  for await (const event of readEventData(response.body)) streamed = JSON.parse(event);
-  assert.equal(streamed.status, 200);
-  const { messages, debugRuns } = streamed.result;
-  const reply = messages.at(-1);
-  assert.equal(reply.role, 'assistant');
-  assert.deepEqual(reply.consentLinks, [secondLink, link]);
-  assert.equal(debugRuns[0].outcome, 'awaiting-consent');
-  assert.doesNotMatch(JSON.stringify(streamed), /private-data|javascript:|user:secret|token-api/);
-  assert.doesNotMatch(JSON.stringify(debugRuns), /consent\.example\.com|Use the tool/);
-  const state = (await request('/api/state')).data;
-  assert.deepEqual(state.agents.find(item => item.id === agent.id).messages, messages);
-
-  const continued = await request('/api/chat', message);
-  assert.equal(continued.response.status, 200);
-  assert.equal(continued.data.messages.at(-1).consentLinks, undefined);
-
-  await request('/api/reset', { agentId: agent.id });
-  const rejected = await request('/api/chat', { ...message, message: 'Invalid consent' });
-  assert.equal(rejected.response.status, 502);
-  assert.doesNotMatch(JSON.stringify(rejected.data), /consent\.example\.com|javascript:/);
-  const json = await request('/api/chat', message);
-  assert.deepEqual(json.data.messages.at(-1).consentLinks, [link, secondLink]);
-});
-
 test('HTTPS hosting keeps shared agent registrations behind tenant sign-in', async () => {
   const appOrigin = 'https://chat.example.azurewebsites.net';
   const clientSecret = 'test-client-secret';
@@ -408,142 +268,6 @@ test('a configured Entra tenant is used for sign-in and rejects another tenant',
   assert.equal(accepted.response.headers.get('location'), '/?agent=');
   assert.equal((await request('/api/state')).data.account.name, 'Test User');
   assert.ok(mock.tokenCalls.every(({ body }) => !body.has('client_secret')));
-});
-
-function responsesRegistration(name) {
-  return {
-    name,
-    endpointUrl: `https://example.services.ai.azure.com/api/projects/project/agents/${name}/endpoint/protocols/openai/responses?api-version=v1`,
-    scope: `api://${name}/access_agent`,
-  };
-}
-
-async function addAgent(request, registration) {
-  const { response, data } = await request('/api/agents', registration);
-  assert.equal(response.status, 201);
-  return data.agent;
-}
-
-test('debug captures safe metadata only when enabled and retains the latest 20 runs per agent and session', async () => {
-  const registration = responsesRegistration('debug-agent');
-  const secret = 'not-for-diagnostics';
-  const mock = mockEntra(async (_url, options) => {
-    const { input } = JSON.parse(options.body);
-    if (input === 'private-prompt-failure') {
-      return Response.json({ error: { code: 'BadRequest', message: 'private-error-body' } }, {
-        status: 400, headers: { 'x-ms-request-id': secret },
-      });
-    }
-    return Response.json({ id: 'resp_debug', status: 'completed', usage: { input_tokens: 3, output_tokens: 5, total_tokens: 8 },
-      output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'private-reply' }] }],
-    }, { headers: { 'x-ms-request-id': 'foundry-debug-id' } });
-  });
-  const browser = start(mock.fetcher, undefined, entra.clientId, undefined, secret);
-  const request = browser();
-  await request('/api/state');
-  const agent = await addAgent(request, registration);
-  const otherAgent = await addAgent(request, responsesRegistration('other-debug-agent'));
-  const toggle = enabled => request('/api/debug', { agentId: agent.id, enabled });
-  const send = (message, agentId = agent.id) => request('/api/chat', { agentId, message });
-  assert.equal((await toggle(true)).response.status, 401);
-  await signIn(request, mock, agent.id);
-  assert.equal((await send('before opt-in')).data.debugRuns, undefined);
-  assert.equal((await toggle(true)).data.debugEnabled, true);
-  assert.equal((await send('other agent', otherAgent.id)).data.debugRuns, undefined);
-  const { data } = await send('private-prompt-success');
-  const run = data.debugRuns[0];
-  assert.equal(run.outcome, 'succeeded');
-  assert.equal(run.protocol, 'responses');
-  assert.ok(run.durationMs >= 0);
-  assert.deepEqual(run.steps.map(({ stage }) => stage), ['token-cache', 'foundry-request', 'response']);
-  assert.equal(run.steps[1].requestId, 'foundry-debug-id');
-  assert.equal(run.steps[1].httpStatus, 200);
-  assert.equal(run.steps[2].responseId, 'resp_debug');
-  assert.equal(run.steps[2].totalTokens, 8);
-  const failure = await send('private-prompt-failure');
-  assert.equal(failure.response.status, 400);
-  assert.equal(failure.data.debugRuns[0].outcome, 'failed');
-  assert.equal(failure.data.debugRuns[0].steps.at(-1).code, 'BadRequest');
-  assert.doesNotMatch(JSON.stringify(failure.data.debugRuns), /private-|not-for-diagnostics|token-api:\/\//);
-  for (let index = 0; index < 20; index += 1) await send('retention check');
-  const stored = (await request('/api/state')).data.agents.find(item => item.id === agent.id).debugRuns;
-  assert.equal(stored.length, 20);
-  assert.ok(stored.every(item => item.id !== run.id));
-  assert.equal((await request('/api/reset', { agentId: agent.id })).response.status, 200);
-  assert.equal((await toggle(false)).data.debugRuns.length, 20);
-  assert.equal((await send('recording disabled')).data.debugRuns, undefined);
-  const otherSession = browser();
-  assert.ok((await otherSession('/api/state')).data.agents.every(item => !item.debugEnabled && !item.debugRuns.length));
-  assert.ok((await request('/api/logout', {})).data.agents.every(item => !item.debugEnabled && !item.debugRuns.length));
-});
-
-test('Responses tool calls appear in chat and debug without exposing arguments, output, or credentials', async () => {
-  const registration = responsesRegistration('tool-agent');
-  const secret = 'private-client-secret';
-  const mock = mockEntra((_url, options) => {
-    const { input } = JSON.parse(options.body);
-    const accessToken = options.headers.authorization.slice('Bearer '.length);
-    const output = [
-      { type: 'web_search_call', id: 'ws_1', status: 'completed', action: {
-        type: 'search', query: 'private-search-query', sources: [{ url: 'https://example.com/private-source' }],
-      } },
-      { type: 'file_search_call', id: 'fs_1', status: 'completed', queries: ['private-file-query'], results: [] },
-      { type: 'code_interpreter_call', id: 'code_1', status: 'completed', code: 'private-code',
-        outputs: [{ type: 'logs', logs: 'private-log' }] },
-      { type: 'function_call', name: 'lookup', id: 'fc_1', call_id: 'call_1', status: 'completed', arguments: 'private-args' },
-      { type: 'function_call_output', id: 'out_1', call_id: 'call_1', output: 'private-result' },
-      { type: 'function_call', name: 'review', call_id: 'call_2', status: 'completed' },
-      { type: 'mcp_call', name: secret, id: accessToken, server_label: 'sample-mcp',
-        error: { code: 'Unavailable', message: 'private-tool-error' } },
-      { type: 'mcp_approval_request', id: 'approval_1', name: 'write_file', arguments: 'private-approval' },
-      { type: 'reasoning', summary: ['private-reasoning'] },
-      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Public reply' }] },
-    ];
-    if (input === 'tool only') output.pop();
-    return Response.json({ id: 'responses_tool_test', status: input === 'failed response' ? 'failed' : 'completed', output });
-  });
-  const request = start(mock.fetcher, undefined, entra.clientId, undefined, secret)();
-  await request('/api/state');
-  const agent = await addAgent(request, registration);
-  await signIn(request, mock, agent.id);
-  const send = message => request('/api/chat', { agentId: agent.id, message });
-  const first = (await send('tool request')).data;
-  assert.equal(first.debugRuns, undefined);
-  assert.deepEqual(first.messages.at(-1).tools, [
-    { type: 'web_search_call', status: 'completed', itemId: 'ws_1', action: 'search', sourceCount: 1, resultIncluded: true },
-    { type: 'file_search_call', status: 'completed', itemId: 'fs_1', resultCount: 0, resultIncluded: true },
-    { type: 'code_interpreter_call', status: 'completed', itemId: 'code_1', outputCount: 1, resultIncluded: true },
-    { type: 'function_call', name: 'lookup', status: 'result-returned', callId: 'call_1', itemId: 'fc_1',
-      resultItemId: 'out_1', reportedStatus: 'completed', resultIncluded: true },
-    { type: 'function_call', name: 'review', status: 'requested', callId: 'call_2', reportedStatus: 'completed', resultIncluded: false },
-    { type: 'mcp_call', status: 'failed', serverLabel: 'sample-mcp', errorCode: 'Unavailable', resultIncluded: false },
-    { type: 'mcp_approval_request', name: 'write_file', status: 'approval-required', itemId: 'approval_1', resultIncluded: false },
-  ]);
-  assert.doesNotMatch(JSON.stringify(first), /private-|token-api:\/\//);
-  await request('/api/debug', { agentId: agent.id, enabled: true });
-  const second = await send('tool only');
-  assert.match(second.data.messages.at(-1).text, /tool activity without a text reply/);
-  const details = second.data.debugRuns[0].steps.at(-1).tools;
-  assert.deepEqual(details, second.data.messages.at(-1).tools);
-  assert.doesNotMatch(JSON.stringify(second.data), /private-|token-api:\/\//);
-  const failed = await send('failed response');
-  assert.equal(failed.response.status, 502);
-  assert.equal(failed.data.debugRuns[0].steps.at(-1).tools.length, 7);
-});
-
-test('Copilot harness returns an unsupported error without attempting conversation creation', async () => {
-  const agent = normalizeAgent(responsesRegistration('copilot-agent'), 'test');
-  for (const harness of ['github_copilot_preview', 'microsoft_copilot_preview']) {
-    const calls = [];
-    await assert.rejects(invokeAgent(agent, 'test-token', 'Hello', {}, async url => {
-      calls.push(url);
-      return Response.json({ error: { code: 'bad_request', message:
-        "The 'conversation' parameter is required for prompt agents using the '" + harness + "' harness." } }, {
-        status: 400, headers: { 'x-ms-request-id': 'copilot-request' },
-      });
-    }), { status: 400, requestId: 'copilot-request', message: /Copilot harness agents are unsupported/ });
-    assert.deepEqual(calls, [agent.endpointUrl]);
-  }
 });
 
 test('Azure RBAC registrations are hidden and retained on disk, and new registrations require Blueprint scopes', async t => {
@@ -836,40 +560,6 @@ test('A2A v1 uses Prompt task and context IDs while Hosted calls stay single-tur
   ]);
 });
 
-function recordingLogger() {
-  const entries = { error: [], warn: [] };
-  return { entries, error: message => entries.error.push(message), warn: message => entries.warn.push(message) };
-}
-
-test('unexpected Entra and Foundry failures are logged without response bodies and keep distinct messages', async () => {
-  const registration = responsesRegistration('logged-agent');
-  let entraDown = true;
-  const mock = mockEntra(async () => new Response('gateway-body-text', { status: 200, headers: { 'content-type': 'application/json' } }), () => {
-    if (entraDown) throw new TypeError('fetch failed', { cause: new Error('getaddrinfo ENOTFOUND login.microsoftonline.com') });
-  });
-  const logger = recordingLogger();
-  const request = start(mock.fetcher, undefined, entra.clientId, undefined, 'client-secret-value', logger)();
-  await request('/api/state');
-  const agent = await addAgent(request, registration);
-  await signIn(request, mock, agent.id);
-
-  const entraFailure = await request('/api/chat', { agentId: agent.id, message: 'Hello' });
-  assert.equal(entraFailure.response.status, 502);
-  assert.match(entraFailure.data.error, /^Could not reach Microsoft Entra ID\./);
-  assert.equal(logger.entries.error.length, 1);
-  assert.match(logger.entries.error[0], /fetch failed[\s\S]*Caused by: Error: getaddrinfo ENOTFOUND/);
-
-  entraDown = false;
-  const foundryFailure = await request('/api/chat', { agentId: agent.id, message: 'Hello again' });
-  assert.equal(foundryFailure.response.status, 502);
-  assert.match(foundryFailure.data.error, /^Could not reach Foundry\./);
-  assert.equal(logger.entries.error.length, 2);
-  assert.match(logger.entries.error[1], /SyntaxError: The response was not valid JSON\./);
-  for (const entry of logger.entries.error) {
-    assert.doesNotMatch(entry, /gateway-body-text|client-secret-value|token-api:/);
-  }
-});
-
 test('the registry keeps unusable entries on disk and reports files it cannot read', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'foundry-invalid-registry-'));
   const registryPath = join(directory, 'agents.registered.json');
@@ -942,3 +632,28 @@ test('sessions slide while in use and the oldest anonymous session is evicted at
   assert.equal(expired.data.account, null);
   assert.ok(expired.setCookie);
 });
+
+for (const stream of [false, true]) {
+  test(`Responses keeps only confirmed session IDs over ${stream ? 'SSE' : 'JSON'}`, async () => {
+    const calls = [];
+    const { send, state, reset } = await responsesChat(stream, body => {
+      calls.push(body);
+      const status = ['failed', 'incomplete'].includes(body.input) ? body.input : 'completed';
+      const result = { id: body.input, status, output: [] };
+      if (body.input === 'both' || body.input === 'body') result.agent_session_id = 'from-body';
+      const sessionId = body.input === 'both' ? 'from-header' : status === 'completed' ? undefined : 'discard';
+      return foundryResponse(result, { stream, sessionId });
+    });
+    for (const message of ['both', 'failed', 'incomplete', 'missing', 'body', 'last']) {
+      const expected = ['failed', 'incomplete'].includes(message) ? 502 : 200;
+      assert.equal((await send(message)).status, expected);
+    }
+    assert.equal((await state()).messages.length, 8);
+    assert.equal((await reset()).response.status, 200);
+    assert.equal((await send('fresh')).status, 200);
+    assert.deepEqual(calls.map(call => [call.previous_response_id, call.agent_session_id]), [
+      [undefined, undefined], ['both', 'from-header'], ['both', 'from-header'], ['both', 'from-header'],
+      ['missing', 'from-header'], ['body', 'from-body'], [undefined, undefined],
+    ]);
+  });
+}

@@ -198,12 +198,27 @@ async function readResponsesStream(body, onText, requestId, accessToken, signal)
   throw new RequestError(502, 'The agent did not complete its response.', requestId);
 }
 
+function safeConsentValue(link, privateValues) {
+  // Inspect nested redirect parameters without rewriting the signed URL.
+  let value = link;
+  for (let depth = 0; ; depth++) {
+    if (privateValues.some(secret => secret && value.includes(secret))) return false;
+    if (!/%[0-9a-f]{2}/i.test(value)) return true;
+    if (depth === 3) return false;
+    try {
+      value = decodeURIComponent(value);
+    } catch {
+      return false;
+    }
+  }
+}
+
 function responseConsentLinks(items, privateValues) {
   const links = new Set();
   for (const item of items) {
     const link = item?.consent_link;
-    if (item?.type !== 'oauth_consent_request' || typeof link !== 'string' || !/^https:\/\/[^/?#]/i.test(link) ||
-        /[\s\u0000-\u001f\u007f\\]/.test(link) || privateValues.some(secret => secret && link.includes(secret))) continue;
+    if (typeof link !== 'string' || !/^https:\/\/[^/?#]/i.test(link) ||
+        /[\s\u0000-\u001f\u007f\\]/.test(link) || !safeConsentValue(link, privateValues)) continue;
     const url = URL.parse(link);
     if (url?.hostname && !url.username && !url.password) links.add(link);
   }
@@ -223,9 +238,11 @@ export async function invokeAgent(agent, accessToken, input, thread, fetcher = f
   const tools = collectResponseTools(output, privateValues);
   const hasResponseId = typeof result?.id === 'string' && Boolean(result.id);
   const completed = hasResponseId && result.status === 'completed';
+  const requests = [...output.filter(item => item?.type === 'oauth_consent_request'), ...consentItems];
   const consentLinks = hasResponseId && (completed || result.status === 'incomplete')
-    ? responseConsentLinks([...output, ...consentItems], privateValues) : [];
-  const outcome = consentLinks.length ? 'awaiting-consent' : completed ? 'succeeded' : 'failed';
+    ? responseConsentLinks(requests, privateValues) : [];
+  const consentOnly = requests.length > 0 && output.every(item => item?.type === 'oauth_consent_request');
+  const outcome = consentLinks.length ? 'awaiting-consent' : completed && !consentOnly ? 'succeeded' : 'failed';
   debug?.step('response', outcome, {
     responseId: result?.id, responseStatus: result?.status, usage: result?.usage, code: result?.error?.code, tools,
   });

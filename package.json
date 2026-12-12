@@ -10,7 +10,11 @@
     "dev": "react-router dev",
     "build": "react-router build",
     "start": "node --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/start.js",
-    "test": "node --test"
+    "test": "node --test \"test/*.test.mjs\"",
+    "test:protocol": "node --test test/chat.test.mjs test/consent.test.mjs test/event-stream.test.mjs",
+    "test:security": "node --test test/security.test.mjs test/consent.test.mjs",
+    "test:e2e": "node --test e2e/chat.e2e.mjs",
+    "verify": "npm test && npm run build"
   },
   "dependencies": {
     "@react-router/express": "^8.5.3",
@@ -23,6 +27,7 @@
   },
   "devDependencies": {
     "@react-router/dev": "^8.5.3",
+    "playwright": "^1.66.0",
     "vite": "^8.4.1"
   }
 }
