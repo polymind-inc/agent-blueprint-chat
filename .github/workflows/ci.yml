@@ -28,6 +28,11 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+      - name: Verify production chat in Chromium
+        if: runner.os == 'Linux'
+        run: |
+          npx playwright install --with-deps chromium --only-shell
+          npm run test:e2e
       - name: Verify generated ARM template
         if: runner.os == 'Linux'
         env:
@@ -37,3 +42,14 @@ jobs:
           az bicep install --version v0.49.2
           az bicep build --file azuredeploy.bicep
           git diff --exit-code -- azuredeploy.json
+
+  container:
+    name: Container startup
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --platform linux/amd64 --tag chat-ci .
+      - run: bash scripts/check-container.sh chat-ci
