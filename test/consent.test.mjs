@@ -70,6 +70,16 @@ test('Responses OAuth consent links survive streaming and allow a follow-up usin
 });
 
 for (const stream of [false, true]) {
+  test(`Consent preserves literal percent signs beside nested URLs over ${stream ? 'SSE' : 'JSON'}`, async () => {
+    const link = 'https://consent.example.com/?ticket=100%25&redirect=https%253A%252F%252Ftool.example';
+    const { send } = await responsesChat(stream, () => foundryResponse({
+      id: 'consent', status: 'completed', output: [{ type: 'oauth_consent_request', consent_link: link }],
+    }, { stream }));
+    const { status, result } = await send('consent');
+    assert.equal(status, 200);
+    assert.deepEqual(result.messages.at(-1).consentLinks, [link]);
+  });
+
   test(`Invalid consent cannot advance a conversation over ${stream ? 'SSE' : 'JSON'}`, async () => {
     const calls = [];
     const { send, state: getState, logger } = await responsesChat(stream, (body, options) => {
@@ -80,18 +90,24 @@ for (const stream of [false, true]) {
         encoded: 'https://consent.example.com/?value=' + encodeURIComponent(secret),
         nested: 'https://consent.example.com/' + encodeURIComponent(encodeURIComponent(secret)),
         malformed: 'https://consent.example.com/?ticket=%FF',
+        bare: 'https://consent.example.com/?ticket=%',
+        short: 'https://consent.example.com/?ticket=%2',
+        nonhex: 'https://consent.example.com/?ticket=%GG',
+        reasoning: 'http://consent.example.com',
+        mcp_list_tools: 'http://consent.example.com',
         deep: 'https://consent.example.com/?ticket=%2525252B',
       };
       const link = links[body.input];
       const item = { type: 'oauth_consent_request', consent_link: link };
       const events = link && stream ? [{ type: 'response.output_item.done', output_index: 0, item }] : [];
       const output = link && !stream ? [item] : [];
+      if (['reasoning', 'mcp_list_tools'].includes(body.input)) output.push({ type: body.input });
       return foundryResponse({ id: body.input, status: 'completed', output },
         { stream, events, sessionId: link ? 'discard' : 'keep' });
     });
     const first = await send('initial');
     assert.equal(first.status, 200);
-    const rejected = ['encoded', 'nested', 'insecure', 'malformed', 'deep'];
+    const rejected = ['encoded', 'nested', 'insecure', 'malformed', 'deep', 'bare', 'short', 'nonhex', 'reasoning', 'mcp_list_tools'];
     for (const message of rejected) {
       const failed = await send(message);
       assert.equal(failed.status, 502);

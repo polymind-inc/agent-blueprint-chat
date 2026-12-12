@@ -200,13 +200,15 @@ async function readResponsesStream(body, onText, requestId, accessToken, signal)
 
 function safeConsentValue(link, privateValues) {
   // Inspect nested redirect parameters without rewriting the signed URL.
+  // Only the original URL must escape every percent sign. %25 can decode to literal text.
+  if (/%(?![0-9a-f]{2})/i.test(link)) return false;
   let value = link;
   for (let depth = 0; ; depth++) {
     if (privateValues.some(secret => secret && value.includes(secret))) return false;
     if (!/%[0-9a-f]{2}/i.test(value)) return true;
     if (depth === 3) return false;
     try {
-      value = decodeURIComponent(value);
+      value = value.replace(/(?:%[0-9a-f]{2})+/gi, encoded => decodeURIComponent(encoded));
     } catch {
       return false;
     }
@@ -241,7 +243,13 @@ export async function invokeAgent(agent, accessToken, input, thread, fetcher = f
   const requests = [...output.filter(item => item?.type === 'oauth_consent_request'), ...consentItems];
   const consentLinks = hasResponseId && (completed || result.status === 'incomplete')
     ? responseConsentLinks(requests, privateValues) : [];
-  const consentOnly = requests.length > 0 && output.every(item => item?.type === 'oauth_consent_request');
+  const text = output
+    .filter(item => item?.type === 'message' && item.role === 'assistant')
+    .flatMap(item => item.content ?? [])
+    .map(item => item.type === 'output_text' ? item.text : item.type === 'refusal' ? item.refusal : '')
+    .filter(Boolean)
+    .join('\n');
+  const consentOnly = requests.length > 0 && !text.trim() && !tools.length;
   const outcome = consentLinks.length ? 'awaiting-consent' : completed && !consentOnly ? 'succeeded' : 'failed';
   debug?.step('response', outcome, {
     responseId: result?.id, responseStatus: result?.status, usage: result?.usage, code: result?.error?.code, tools,
@@ -249,12 +257,6 @@ export async function invokeAgent(agent, accessToken, input, thread, fetcher = f
   if (outcome === 'failed') {
     throw new RequestError(502, 'The agent did not complete its response.', requestId);
   }
-  const text = output
-    .filter(item => item?.type === 'message' && item.role === 'assistant')
-    .flatMap(item => item.content ?? [])
-    .map(item => item.type === 'output_text' ? item.text : item.type === 'refusal' ? item.refusal : '')
-    .filter(Boolean)
-    .join('\n');
   const fallback = tools.length ? 'The agent returned tool activity without a text reply.' : 'The agent did not return any text.';
   return {
     text: text || (consentLinks.length ? '' : fallback),
