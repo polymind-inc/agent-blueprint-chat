@@ -29,6 +29,7 @@ export function App({ initialState, initialSearch }) {
   const navigating = useRef(false);
   const focusComposer = useRef(false);
   const drafts = useRef(new Map());
+  const chatAttempts = useRef(new Map());
   const agent = state.agents.find(item => item.id === selected);
   const busy = actionBusy || Boolean(pending);
   const canInteract = Boolean(agent?.connected) && !busy && agent.approval?.status !== 'submitting';
@@ -125,6 +126,7 @@ export function App({ initialState, initialSearch }) {
         navigate(authorizeUrl);
       } else {
         const signedOut = await requestApi('logout', {});
+        chatAttempts.current.clear();
         setState(signedOut);
         select(signedOut.agents.find(item => item.id === selected) ?? signedOut.agents[0]);
       }
@@ -137,7 +139,10 @@ export function App({ initialState, initialSearch }) {
     if (editing) updateAgent(saved.id, saved);
     else setState(previous => ({ ...previous, agents: [...previous.agents, saved] }));
     setError('');
-    if (!editing || !sameAgentConnection(editing, saved)) select(saved);
+    if (!editing || !sameAgentConnection(editing, saved)) {
+      chatAttempts.current.delete(saved.id);
+      select(saved);
+    }
   }
 
   async function deleteRegistration(editing) {
@@ -146,12 +151,14 @@ export function App({ initialState, initialSearch }) {
     setState(next);
     select(next.agents[Math.min(index, next.agents.length - 1)]);
     drafts.current.delete(editing.id);
+    chatAttempts.current.delete(editing.id);
   }
 
   function resetConversation() {
     focusComposer.current = true;
     return runAction(async () => {
       const result = await requestApi('reset', { agentId: agent.id });
+      chatAttempts.current.delete(agent.id);
       updateAgent(agent.id, { ...result, draft: undefined });
       setDraft('');
     });
@@ -167,10 +174,14 @@ export function App({ initialState, initialSearch }) {
     event.preventDefault();
     const message = draft.trim();
     if (!canSend || !message) return;
-    return runTurn('chat', { message });
+    const previous = chatAttempts.current.get(agent.id);
+    const attempt = previous?.message === message ? previous : { message, turnId: crypto.randomUUID() };
+    chatAttempts.current.set(agent.id, attempt);
+    return runTurn('chat', attempt);
   }
 
   async function runTurn(operation, payload) {
+    const deciding = operation === 'approval';
     setPending(payload);
     setError('');
     try {
@@ -180,20 +191,27 @@ export function App({ initialState, initialSearch }) {
         navigate(result.authorizeUrl);
         return;
       }
-      if (operation === 'chat') setDraft('');
+      if (!deciding) {
+        chatAttempts.current.delete(agent.id);
+        setDraft('');
+      }
       updateAgent(agent.id, {
         messages: result.messages, singleTurn: result.singleTurn, approval: result.approval, draft: undefined,
         debugRuns: result.debugRuns ?? agent.debugRuns,
       });
     } catch (failure) {
       if (failure.debugRuns) updateAgent(agent.id, { debugRuns: failure.debugRuns });
-      const deciding = operation === 'approval';
-      if (deciding || failure.status === 401 || failure.status === 409) {
+      if (deciding || failure.status === undefined || failure.status === 401 || failure.status === 409) {
         const current = await readState();
         if (current) {
           setState(current);
           const refreshedAgent = current.agents.find(item => item.id === selected);
           if (!refreshedAgent) select(current.agents[0]);
+          if (!deciding && refreshedAgent?.messages.some(item => item.turnId === payload.turnId)) {
+            chatAttempts.current.delete(agent.id);
+            setDraft('');
+            return;
+          }
           const approval = refreshedAgent?.approval;
           if (deciding && current.account && refreshedAgent &&
               (approval?.status !== 'pending' || approval.id !== payload.approvalId || approval.failure)) return;

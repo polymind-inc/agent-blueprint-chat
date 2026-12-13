@@ -14,6 +14,7 @@ const sessionLifetime = 8 * 60 * 60_000;
 
 const randomId = () => randomBytes(32).toString('base64url');
 const emptyThread = () => ({ messages: [] });
+const turnIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const sessionCookiePattern = new RegExp(`(?:^|; *)${cookieName}=([A-Za-z0-9_-]{43})(?:;|$)`);
 const sessionCookie = req => sessionCookiePattern.exec(req.headers.get('cookie') ?? '')?.[1];
 
@@ -31,6 +32,11 @@ function agentState({ id, name, protocol, endpointUrl, scope }, thread, signedIn
     connected: signedIn, messages: thread?.messages ?? [], draft: thread?.draft,
     approval: approvalState(thread),
     debugEnabled: thread?.debugEnabled ?? false, debugRuns: thread?.debugRuns ?? [] };
+}
+
+function turnResult(thread, debugRuns) {
+  const { messages, singleTurn } = thread;
+  return { messages, singleTurn, approval: approvalState(thread), debugRuns };
 }
 
 const mutations = new Set(['agents', 'agents/update', 'agents/delete', 'login', 'logout', 'reset', 'chat', 'approval', 'debug']);
@@ -356,7 +362,7 @@ export function createChatService({
       return json({ agent: agentState(agent, session.threads.get(id), Boolean(session.identity)) }, creating ? 201 : 200);
     }
 
-    const { agentId, message } = payload;
+    const { agentId, message, turnId } = payload;
     const agent = agents.get(agentId);
     if (!agent) throw new RequestError(404, 'Agent not found.');
     const thread = session.threads.get(agentId) ?? emptyThread();
@@ -404,9 +410,19 @@ export function createChatService({
         type: 'mcp_approval_response', approval_request_id: requestId, approve: decisions[index],
       }));
     } else {
-      if (thread.approval) throw new RequestError(409, 'Resolve the pending tool approval before sending a message.');
       input = typeof message === 'string' ? message.trim() : '';
       if (!input || input.length > 4000) throw new RequestError(400, 'Enter a message between 1 and 4,000 characters.');
+      if (turnId !== undefined) {
+        if (typeof turnId !== 'string' || !turnIdPattern.test(turnId)) {
+          throw new RequestError(400, 'The chat turn ID is invalid.');
+        }
+        const committed = thread.messages.find(item => item.turnId === turnId);
+        if (committed) {
+          if (committed.text !== input) throw new RequestError(409, 'This chat turn ID has already been used.');
+          return json(turnResult(thread, thread.debugRuns));
+        }
+      }
+      if (thread.approval) throw new RequestError(409, 'Resolve the pending tool approval before sending a message.');
     }
     session.threads.set(agentId, thread);
     thread.busy = true;
@@ -445,12 +461,10 @@ export function createChatService({
         delete thread.draft;
         // A previous SSE result may still reference the old history while waiting for a reader.
         const reply = { role: 'assistant', text: result.text, tools: result.tools, consentLinks: result.consentLinks };
-        const turn = deciding ? [reply] : [{ role: 'user', text: input }, reply];
+        const turn = deciding ? [reply] : [{ role: 'user', text: input, turnId }, reply];
         thread.messages = thread.messages.concat(turn).slice(-100);
         debug?.finish(thread.approval ? 'awaiting-approval' : result.consentLinks ? 'awaiting-consent' : 'succeeded');
-        return { status: 200, result: {
-          messages: thread.messages, singleTurn: thread.singleTurn, approval: approvalState(thread), debugRuns: diagnostics,
-        } };
+        return { status: 200, result: turnResult(thread, diagnostics) };
       } catch (error) {
         if (error?.status === 401) {
           delete thread.accessToken;

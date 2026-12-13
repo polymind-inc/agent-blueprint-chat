@@ -9,6 +9,7 @@ Use the next outbound request and the session state endpoint to verify transitio
 | Completed or incomplete response with ID and valid OAuth link | Save the link and continuation for a manual resend. Reject consent-only replies without a usable link. |
 | Entra interaction required | Preserve the draft for the same account. Resume through the callback. |
 | Failed or interrupted stream | Keep the previous turn and streamed request draft. Release the busy flag even during token refresh. |
+| Result lost after commit | Refresh the conversation. If the browser retries the same pending turn, return the stored conversation without calling Foundry again while the turn is in history. |
 | New chat | Clear messages, draft and protocol continuation IDs. |
 | A2A input required | Carry task and context IDs into the next SendMessage. |
 | A2A completed task | Retain the context and drop the task ID. |

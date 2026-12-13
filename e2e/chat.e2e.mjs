@@ -105,6 +105,35 @@ test('production chat with mocked Entra and Foundry', { timeout: 60000 }, async 
     assert.equal(await page.getByRole('article').count(), 0);
   });
 
+  for (const stateUnavailable of [false, true]) {
+    await t.test(`a lost chat result does not replay the turn (state unavailable: ${stateUnavailable})`, async subtest => {
+      const { page, input } = await openChat(subtest);
+      responses.push(foundryResponse({ id: 'accepted', status: 'completed', output: [
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Original reply' }] },
+      ] }, { stream: true }));
+      const chatPath = '**/api/chat';
+      const dropResult = async route => {
+        const response = await route.fetch();
+        assert.match(await response.text(), /Original reply/);
+        await route.abort();
+      };
+      await page.route(chatPath, dropResult);
+      if (stateUnavailable) await page.route('**/api/state', route => route.abort());
+      await input.fill('Submit once');
+      await input.press('Enter');
+      if (stateUnavailable) {
+        await page.getByRole('alert').waitFor();
+        assert.equal(await input.inputValue(), 'Submit once');
+        await page.unroute(chatPath, dropResult);
+        // Leave the state endpoint offline to exercise the retry at the chat endpoint.
+        await input.press('Enter');
+      }
+      await page.getByText('Original reply', { exact: true }).waitFor();
+      assert.equal(await input.inputValue(), '');
+      assert.equal(await page.getByText('Submit once', { exact: true }).count(), 1);
+    });
+  }
+
   await t.test('approval decisions match tool order and cannot be repeated after reload', async subtest => {
     const { page, input } = await openChat(subtest);
     const first = { type: 'mcp_approval_request', name: 'lookup', id: 'first' };
