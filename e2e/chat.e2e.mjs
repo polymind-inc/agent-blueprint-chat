@@ -109,7 +109,7 @@ test('production chat with mocked Entra and Foundry', { timeout: 60000 }, async 
     assert.equal(await page.getByRole('article').count(), 0);
   });
 
-  for (const failure of ['network', 'state unavailable', 408, 502, 504]) {
+  for (const failure of ['network', 'state unavailable', 'state recovers', 'state hangs', 408, 502, 504]) {
     await t.test(`a lost chat result does not replay the turn (${failure})`, async subtest => {
       const { page, input } = await openChat(subtest);
       responses.push(foundryResponse({ id: 'accepted', status: 'completed', output: [
@@ -126,16 +126,25 @@ test('production chat with mocked Entra and Foundry', { timeout: 60000 }, async 
         }
       };
       await page.route(chatPath, dropResult);
-      const stateUnavailable = failure === 'state unavailable';
-      if (stateUnavailable) await page.route('**/api/state', route => route.abort());
+      const statePath = '**/api/state';
+      const stateUnavailable = failure === 'state unavailable' || failure === 'state recovers';
+      if (stateUnavailable) await page.route(statePath, route => route.abort());
+      if (failure === 'state hangs') await page.route(statePath, () => {});
       await input.fill('Submit once');
       await input.press('Enter');
-      if (stateUnavailable) {
-        await page.getByRole('alert').waitFor();
+      if (stateUnavailable || failure === 'state hangs') {
+        await page.getByRole('alert').waitFor({ timeout: 8000 });
         assert.equal(await input.inputValue(), 'Submit once');
         await page.unroute(chatPath, dropResult);
-        // Leave the state endpoint offline to exercise the retry at the chat endpoint.
-        await input.press('Enter');
+        if (failure === 'state recovers') {
+          await page.unroute(statePath);
+        } else {
+          // Exercise direct retry while state requests still fail or hang.
+          await input.fill('Different turn');
+          assert.ok(await page.getByRole('button', { name: 'Send', exact: true }).isDisabled());
+          await input.fill('Submit once');
+          await input.press('Enter');
+        }
       }
       await page.getByText('Original reply', { exact: true }).waitFor();
       assert.equal(await input.inputValue(), '');

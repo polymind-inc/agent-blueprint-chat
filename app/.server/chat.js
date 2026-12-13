@@ -40,6 +40,10 @@ function turnResult(thread, debugRuns) {
   return { messages, singleTurn, approval: approvalState(thread), debugRuns };
 }
 
+function ensureThreadIdle(thread) {
+  if (thread.busy) throw new RequestError(409, 'Try again after the current request finishes.');
+}
+
 const mutations = new Set(['agents', 'agents/update', 'agents/delete', 'login', 'logout', 'reset', 'chat', 'approval', 'debug']);
 
 async function waitFor(promise, signal) {
@@ -367,7 +371,7 @@ export function createChatService({
     const agent = agents.get(agentId);
     if (!agent) throw new RequestError(404, 'Agent not found.');
     const thread = session.threads.get(agentId) ?? emptyThread();
-    if (thread.busy) throw new RequestError(409, 'Try again after the current request finishes.');
+    if (operation !== 'chat') ensureThreadIdle(thread);
 
     if (operation === 'debug') {
       if (!session.identity) throw new RequestError(401, `Sign in to ${appName}.`);
@@ -420,9 +424,10 @@ export function createChatService({
         const committed = thread.messages.find(item => item.turnId === turnId);
         if (committed) {
           if (committed.text !== input) throw new RequestError(409, 'This chat turn ID has already been used.');
-          return json(turnResult(thread, thread.debugRuns));
+          return json({ ...turnResult(thread, thread.debugRuns), pendingTurnId: thread.pendingTurnId, draft: thread.draft });
         }
       }
+      ensureThreadIdle(thread);
       if (thread.approval) throw new RequestError(409, 'Resolve the pending tool approval before sending a message.');
     }
     session.threads.set(agentId, thread);

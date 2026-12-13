@@ -35,8 +35,9 @@ async function readChat(response, onText) {
   return apiResult(final.result, final.status);
 }
 
-export async function requestApi(path, payload, onText) {
-  const options = payload === undefined ? undefined : {
+export async function requestApi(path, payload, onText, signal) {
+  const options = payload === undefined ? { signal } : {
+    signal,
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
   };
   if (onText) options.headers.Accept = eventStreamType;

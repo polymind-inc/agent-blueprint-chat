@@ -10,6 +10,7 @@ Use the next outbound request and the session state endpoint to verify transitio
 | Entra interaction required | Preserve the draft for the same account. Resume through the callback. |
 | Failed or interrupted stream | Keep the previous turn and streamed request draft. Release the busy flag even during token refresh. |
 | Result lost or gateway error | Refresh the conversation. If the browser retries the same committed turn, return the stored conversation without calling Foundry again while the turn is in history. |
+| State endpoint unavailable after a lost result | Keep checking with bounded requests. Allow a manual retry with the same turn ID while the outcome is unknown. |
 | Browser reloads with a turn in progress | Show the pending turn from session state. Refresh the conversation until the turn settles before enabling another send for that agent. |
 | New chat | Clear messages, draft and protocol continuation IDs. |
 | A2A input required | Carry task and context IDs into the next SendMessage. |
