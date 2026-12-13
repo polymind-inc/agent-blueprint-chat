@@ -103,6 +103,13 @@ test('production chat with mocked Entra and Foundry', { timeout: 60000 }, async 
     await page.reload();
     assert.equal(await input.inputValue(), 'Resume this');
     assert.equal(await page.getByRole('article').count(), 0);
+
+    await input.fill('');
+    await page.getByRole('button', { name: /Beta.*Responses/ }).click();
+    await page.getByRole('heading', { name: 'Beta' }).waitFor();
+    await page.getByRole('button', { name: /Alpha.*Responses/ }).click();
+    await page.getByRole('heading', { name: 'Alpha' }).waitFor();
+    assert.equal(await input.inputValue(), '');
   });
 
   await t.test('approval decisions match tool order and cannot be repeated after reload', async subtest => {
