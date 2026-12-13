@@ -52,7 +52,7 @@ export async function requestApi(path, payload, onText) {
 
 export function authError(params) {
   const messages = {
-    state: 'This sign-in request expired or started in another tab. Sign in again.',
+    state: 'This sign-in request is no longer active. Sign in again.',
     consent: 'Sign-in could not be completed. Check the account, tenant ID, and Microsoft Entra consent settings.',
     token: 'Could not get a token from Microsoft Entra. Check the tenant ID, client ID, redirect URI, and delegated permissions.',
     busy: 'Another request is in progress. Try again when it finishes.',

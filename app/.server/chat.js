@@ -11,6 +11,7 @@ import { loadAgentRegistry } from './registry.js';
 const localOrigin = 'http://localhost:4317';
 const cookieName = 'foundry_chat';
 const sessionLifetime = 8 * 60 * 60_000;
+const maxPendingAuthorizations = 16;
 
 const randomId = () => randomBytes(32).toString('base64url');
 const emptyThread = () => ({ messages: [] });
@@ -163,7 +164,7 @@ export function createChatService({
   function createSession(headers) {
     while (sessions.size >= maxSessions) evictOldestSession();
     const id = randomId();
-    const session = { expiresAt: Date.now() + sessionLifetime, threads: new Map() };
+    const session = { expiresAt: Date.now() + sessionLifetime, threads: new Map(), pendingAuthorizations: new Map() };
     sessions.set(id, session);
     setSessionCookie(headers, id);
     return session;
@@ -171,7 +172,15 @@ export function createChatService({
 
   function beginAuth(session, agentId, identity, scope, debug) {
     const { url, pending } = entra.start(agentId, identity, scope);
-    session.pending = { ...pending, debug };
+    const authorizations = session.pendingAuthorizations;
+    const now = Date.now();
+    for (const [state, authorization] of authorizations) {
+      if (authorization.expiresAt <= now) authorizations.delete(state);
+    }
+    if (authorizations.size >= maxPendingAuthorizations) {
+      authorizations.delete(authorizations.keys().next().value);
+    }
+    authorizations.set(pending.state, { ...pending, debug });
     return url;
   }
 
@@ -221,7 +230,9 @@ export function createChatService({
   function clearAgentConnections(agentId) {
     for (const session of sessions.values()) {
       session.threads.delete(agentId);
-      if (session.pending?.agentScope && session.pending.agentId === agentId) delete session.pending;
+      for (const [state, pending] of session.pendingAuthorizations) {
+        if (pending.agentScope && pending.agentId === agentId) session.pendingAuthorizations.delete(state);
+      }
     }
   }
 
@@ -250,11 +261,13 @@ export function createChatService({
     }
 
     if (req.method === 'GET' && operation === 'callback') {
-      const pending = session?.pending;
-      if (!pending || pending.expiresAt <= now || pending.state !== url.searchParams.get('state')) {
+      const state = url.searchParams.get('state');
+      const pending = session?.pendingAuthorizations.get(state);
+      if (!pending) {
         return redirect('/?auth=state');
       }
-      delete session.pending;
+      session.pendingAuthorizations.delete(state);
+      if (pending.expiresAt <= now) return redirect('/?auth=state');
       const back = `/?agent=${encodeURIComponent(pending.agentId ?? '')}`;
       const code = url.searchParams.get('code');
       const finishConsent = (outcome, errorCode) => {
@@ -290,7 +303,7 @@ export function createChatService({
           sessions.set(id, session);
           session.expiresAt = Date.now() + sessionLifetime;
           session.identity = identity;
-          delete session.pending;
+          session.pendingAuthorizations.clear();
           setSessionCookie(headers, id);
         }
         if (typeof token.refresh_token === 'string' && token.refresh_token) session.refreshToken = token.refresh_token;

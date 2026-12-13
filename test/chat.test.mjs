@@ -503,6 +503,33 @@ test('incremental consent keeps the draft and rejects a forged token and a diffe
   assert.equal((await request('/api/state')).data.agents[0].draft, undefined);
 });
 
+test('parallel incremental consents keep each agent’s draft and callback', async () => {
+  const grants = [];
+  const mock = mockEntra((_url, options) => {
+    grants.push(options.headers.authorization);
+    return Response.json({ status: 'completed', id: 'completed', output: [] });
+  }, () => Response.json({ error: 'consent_required' }, { status: 400 }));
+  const request = start(mock.fetcher, undefined, entra.clientId)();
+  await request('/api/state');
+  const alpha = await addAgent(request, responsesRegistration('alpha'));
+  const beta = await addAgent(request, responsesRegistration('beta'));
+  await signIn(request, mock, alpha.id);
+  const send = (agent, message) => request('/api/chat', { agentId: agent.id, message });
+  const first = await send(alpha, 'Restore alpha');
+  const second = await send(beta, 'Restore beta');
+  const firstCallback = mock.callback(first.data.authorizeUrl);
+  const secondCallback = mock.callback(second.data.authorizeUrl);
+
+  assert.equal((await request(firstCallback)).response.headers.get('location'), `/?agent=${alpha.id}`);
+  assert.equal((await request(firstCallback)).response.headers.get('location'), '/?auth=state');
+  assert.equal((await request(secondCallback)).response.headers.get('location'), `/?agent=${beta.id}`);
+  const { data } = await request('/api/state');
+  assert.deepEqual(data.agents.map(agent => agent.draft), ['Restore alpha', 'Restore beta']);
+  assert.equal((await send(alpha, 'Restore alpha')).data.messages.length, 2);
+  assert.equal((await send(beta, 'Restore beta')).data.messages.length, 2);
+  assert.deepEqual(grants, [`Bearer consent-${alpha.scope}`, `Bearer consent-${beta.scope}`]);
+});
+
 test('A2A v1 uses Prompt task and context IDs while Hosted calls stay single-turn', async () => {
   const base = 'https://example.services.ai.azure.com/api/projects/project/agents/test-agent/endpoint/protocols/a2a';
   const blueprintId = '33333333-3333-3333-3333-333333333333';
