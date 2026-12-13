@@ -16,6 +16,10 @@ test('production chat with mocked Entra and Foundry', { timeout: 60000 }, async 
   const registry = await mkdtemp(join(tmpdir(), 'chat-e2e-'));
   t.after(() => rm(registry, { recursive: true, force: true }));
   const agents = ['Alpha', 'Beta'].map(name => ({ ...responsesRegistration(name), id: 'local-' + randomUUID() }));
+  agents.push({
+    ...responsesRegistration('a2a-agent'), id: 'local-' + randomUUID(), name: 'A2A agent', protocol: 'a2a',
+    endpointUrl: 'https://example.services.ai.azure.com/api/projects/project/agents/a2a/endpoint/protocols/a2a',
+  });
   await writeFile(join(registry, 'agents.registered.json'), JSON.stringify({ agents }));
 
   const app = express();
@@ -105,8 +109,8 @@ test('production chat with mocked Entra and Foundry', { timeout: 60000 }, async 
     assert.equal(await page.getByRole('article').count(), 0);
   });
 
-  for (const stateUnavailable of [false, true]) {
-    await t.test(`a lost chat result does not replay the turn (state unavailable: ${stateUnavailable})`, async subtest => {
+  for (const failure of ['network', 'state unavailable', 408, 502, 504]) {
+    await t.test(`a lost chat result does not replay the turn (${failure})`, async subtest => {
       const { page, input } = await openChat(subtest);
       responses.push(foundryResponse({ id: 'accepted', status: 'completed', output: [
         { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Original reply' }] },
@@ -115,9 +119,14 @@ test('production chat with mocked Entra and Foundry', { timeout: 60000 }, async 
       const dropResult = async route => {
         const response = await route.fetch();
         assert.match(await response.text(), /Original reply/);
-        await route.abort();
+        if (typeof failure === 'number') {
+          await route.fulfill({ status: failure, json: { error: 'Gateway lost the response' } });
+        } else {
+          await route.abort();
+        }
       };
       await page.route(chatPath, dropResult);
+      const stateUnavailable = failure === 'state unavailable';
       if (stateUnavailable) await page.route('**/api/state', route => route.abort());
       await input.fill('Submit once');
       await input.press('Enter');
@@ -131,6 +140,46 @@ test('production chat with mocked Entra and Foundry', { timeout: 60000 }, async 
       await page.getByText('Original reply', { exact: true }).waitFor();
       assert.equal(await input.inputValue(), '');
       assert.equal(await page.getByText('Submit once', { exact: true }).count(), 1);
+    });
+  }
+
+  for (const reload of [false, true]) {
+    await t.test(`A2A reconnects to a pending turn without replaying it (reload: ${reload})`, async subtest => {
+      const { page, input } = await openChat(subtest);
+      await page.getByRole('button', { name: /^A2A agent/ }).click();
+      await page.getByRole('heading', { name: 'A2A agent' }).waitFor();
+      const started = Promise.withResolvers();
+      const complete = Promise.withResolvers();
+      responses.push(async body => {
+        started.resolve();
+        await complete.promise;
+        return Response.json({ jsonrpc: '2.0', id: body.id, result: {
+          message: { role: 'ROLE_AGENT', parts: [{ text: 'Recovered A2A reply' }] },
+        } });
+      });
+      let chatRequests = 0;
+      await page.route('**/api/chat', async route => {
+        chatRequests += 1;
+        const upstream = route.fetch();
+        await started.promise;
+        await route.abort();
+        await upstream;
+      });
+      const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === '/api/state');
+      try {
+        await input.fill('One A2A turn');
+        await input.press('Enter');
+        await refreshed;
+        if (reload) await page.reload();
+        await page.getByText('The agent is responding…', { exact: true }).waitFor();
+        assert.ok(await input.isDisabled());
+      } finally {
+        complete.resolve();
+      }
+      await page.getByText('Recovered A2A reply', { exact: true }).waitFor();
+      assert.equal(chatRequests, 1);
+      assert.equal(await page.getByText('One A2A turn', { exact: true }).count(), 1);
+      assert.equal(await input.inputValue(), '');
     });
   }
 

@@ -30,6 +30,7 @@ function approvalState(thread) {
 function agentState({ id, name, protocol, endpointUrl, scope }, thread, signedIn) {
   return { id, name, protocol, endpointUrl, scope, singleTurn: thread?.singleTurn ?? false,
     connected: signedIn, messages: thread?.messages ?? [], draft: thread?.draft,
+    pendingTurnId: thread?.pendingTurnId,
     approval: approvalState(thread),
     debugEnabled: thread?.debugEnabled ?? false, debugRuns: thread?.debugRuns ?? [] };
 }
@@ -426,9 +427,13 @@ export function createChatService({
     }
     session.threads.set(agentId, thread);
     thread.busy = true;
+    const streaming = agent.protocol === 'responses' && req.headers.get('accept') === eventStreamType;
     if (deciding) {
       approval.status = 'submitting';
       delete approval.failure;
+    } else {
+      thread.pendingTurnId = turnId;
+      if (turnId || streaming) thread.draft = input;
     }
     const privateValues = [clientSecret, cookie, session.refreshToken];
     const debug = startDebugRun(thread, agent.protocol, privateValues);
@@ -494,13 +499,11 @@ export function createChatService({
         return failure;
       } finally {
         if (deciding && approval.status === 'submitting') approval.status = 'pending';
+        delete thread.pendingTurnId;
         thread.busy = false;
       }
     }
-    if (agent.protocol === 'responses' && req.headers.get('accept') === eventStreamType) {
-      if (!deciding) thread.draft = input;
-      return streamChat(req, headers, run, deciding);
-    }
+    if (streaming) return streamChat(req, headers, run, deciding);
     const { result, status } = await run();
     return json(result, status);
   }

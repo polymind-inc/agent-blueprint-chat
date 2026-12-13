@@ -11,6 +11,7 @@ import { Sidebar } from './Sidebar.jsx';
 const noMessages = [];
 const readState = () => requestApi('state').catch(() => null);
 const suggestions = ['What can you do?', 'Please remember the context of this conversation.'];
+const hasCommittedTurn = (agent, turnId) => agent?.messages.some(message => message.turnId === turnId);
 
 export function App({ initialState, initialSearch }) {
   const initialParams = new URLSearchParams(initialSearch);
@@ -31,11 +32,12 @@ export function App({ initialState, initialSearch }) {
   const drafts = useRef(new Map());
   const chatAttempts = useRef(new Map());
   const agent = state.agents.find(item => item.id === selected);
+  const recoveringTurnId = agent?.pendingTurnId;
   const busy = actionBusy || Boolean(pending);
-  const canInteract = Boolean(agent?.connected) && !busy && agent.approval?.status !== 'submitting';
+  const canInteract = Boolean(agent?.connected) && !busy && !recoveringTurnId && agent.approval?.status !== 'submitting';
   const canSend = canInteract && !agent.approval;
   const messages = agent?.messages ?? noMessages;
-  const home = !messages.length && !pending;
+  const home = !messages.length && !pending && !recoveringTurnId;
   const debugVisible = Boolean(debugOpen && agent?.connected);
 
   useEffect(() => {
@@ -53,20 +55,34 @@ export function App({ initialState, initialSearch }) {
   }, [searchParams, selected, setSearchParams]);
 
   useEffect(() => {
-    if (busy || agent?.approval?.status !== 'submitting') return;
+    if (busy || (!recoveringTurnId && agent?.approval?.status !== 'submitting')) return;
     let active = true;
     async function refresh() {
       const current = await readState();
       if (!active) return;
-      if (current) setState(current);
-      else timer = setTimeout(refresh, 1000);
+      if (!current) {
+        timer = setTimeout(refresh, 1000);
+        return;
+      }
+      setState(current);
+      if (!recoveringTurnId) return;
+      const refreshed = current.agents.find(item => item.id === agent.id);
+      if (refreshed?.pendingTurnId === recoveringTurnId) return;
+      focusComposer.current = true;
+      if (hasCommittedTurn(refreshed, recoveringTurnId)) {
+        if (chatAttempts.current.get(agent.id)?.turnId === recoveringTurnId) chatAttempts.current.delete(agent.id);
+        setDraft(previous => previous.trim() === agent.draft ? '' : previous);
+        setError('');
+      } else {
+        setError('The chat request ended without a saved reply. Check the conversation before retrying.');
+      }
     }
     let timer = setTimeout(refresh, 1000);
     return () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [agent, busy]);
+  }, [agent, busy, recoveringTurnId]);
 
   useLayoutEffect(() => {
     if (canSend && focusComposer.current) {
@@ -77,7 +93,7 @@ export function App({ initialState, initialSearch }) {
 
   function select(item) {
     // Keep unsent text per agent so switching agents does not discard it.
-    if (selected) drafts.current.set(selected, draft);
+    if (selected && (!recoveringTurnId || draft.trim() !== agent.draft)) drafts.current.set(selected, draft);
     setSelected(item?.id ?? null);
     setSearchParams(item ? { agent: item.id } : {}, { replace: true, preventScrollReset: true });
     setDraft((item && drafts.current.get(item.id)) || item?.draft || '');
@@ -175,7 +191,9 @@ export function App({ initialState, initialSearch }) {
     const message = draft.trim();
     if (!canSend || !message) return;
     const previous = chatAttempts.current.get(agent.id);
-    const attempt = previous?.message === message ? previous : { message, turnId: crypto.randomUUID() };
+    const retry = previous?.message === message && !hasCommittedTurn(agent, previous.turnId);
+    const attempt = retry ? previous : { message, turnId: crypto.randomUUID() };
+    drafts.current.delete(agent.id);
     chatAttempts.current.set(agent.id, attempt);
     return runTurn('chat', attempt);
   }
@@ -201,17 +219,19 @@ export function App({ initialState, initialSearch }) {
       });
     } catch (failure) {
       if (failure.debugRuns) updateAgent(agent.id, { debugRuns: failure.debugRuns });
-      if (deciding || failure.status === undefined || failure.status === 401 || failure.status === 409) {
+      if (deciding || failure.status === undefined || failure.status === 401 || failure.status === 408 ||
+          failure.status === 409 || failure.status >= 500) {
         const current = await readState();
         if (current) {
           setState(current);
           const refreshedAgent = current.agents.find(item => item.id === selected);
           if (!refreshedAgent) select(current.agents[0]);
-          if (!deciding && refreshedAgent?.messages.some(item => item.turnId === payload.turnId)) {
+          if (!deciding && hasCommittedTurn(refreshedAgent, payload.turnId)) {
             chatAttempts.current.delete(agent.id);
             setDraft('');
             return;
           }
+          if (!deciding && refreshedAgent?.pendingTurnId === payload.turnId) return;
           const approval = refreshedAgent?.approval;
           if (deciding && current.account && refreshedAgent &&
               (approval?.status !== 'pending' || approval.id !== payload.approvalId || approval.failure)) return;
@@ -267,7 +287,8 @@ export function App({ initialState, initialSearch }) {
             {agent?.connected && <form id="composer" onSubmit={send} noValidate>
               <label className="visually-hidden" htmlFor="message">Message</label>
               <textarea id="message" ref={messageInput} rows={2} maxLength={4000} placeholder="Type a message" required disabled={!canSend}
-                value={pending?.message ? '' : draft} onChange={event => setDraft(event.target.value)} onKeyDown={handleComposerKey} />
+                value={pending?.message || recoveringTurnId ? '' : draft}
+                onChange={event => setDraft(event.target.value)} onKeyDown={handleComposerKey} />
               <div className="composer-actions">
                 <p className="hint">{agent.approval?.status === 'uncertain' ? 'Start a new chat to continue.'
                   : agent.approval ? 'Resolve the tool approval to continue.' : 'Enter to send · Shift + Enter for a new line'}</p>
