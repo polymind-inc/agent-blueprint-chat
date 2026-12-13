@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { createChatService } from '../app/.server/chat.js';
 import { startDebugRun } from '../app/.server/debug.js';
 import { invokeAgent, normalizeAgent } from '../app/.server/foundry.js';
-import { requestApi } from '../app/client.js';
+import { authError, requestApi } from '../app/client.js';
 import { eventStreamType, readEventData } from '../app/event-stream.js';
 import { addAgent, origin, recordingLogger, responsesChat, responsesRegistration, start } from './helpers/chat.mjs';
 import { entra, mockEntra, signIn } from './helpers/entra.mjs';
@@ -528,6 +528,45 @@ test('parallel incremental consents keep each agent’s draft and callback', asy
   assert.equal((await send(alpha, 'Restore alpha')).data.messages.length, 2);
   assert.equal((await send(beta, 'Restore beta')).data.messages.length, 2);
   assert.deepEqual(grants, [`Bearer consent-${alpha.scope}`, `Bearer consent-${beta.scope}`]);
+});
+
+test('completing an initial sign-in invalidates another tab’s sign-in', async () => {
+  const mock = mockEntra(() => assert.fail('Unexpected Foundry request'));
+  const request = start(mock.fetcher, undefined, entra.clientId)();
+  await request('/api/state');
+  const first = await request('/api/login', {});
+  const second = await request('/api/login', {});
+  const firstCallback = mock.callback(first.data.authorizeUrl);
+  const secondCallback = mock.callback(second.data.authorizeUrl, 'another-account');
+
+  assert.equal((await request(firstCallback)).response.headers.get('location'), '/?agent=');
+  assert.equal((await request(secondCallback)).response.headers.get('location'), '/?auth=state');
+  assert.equal(mock.tokenCalls.length, 1);
+  assert.ok((await request('/api/state')).data.account);
+});
+
+test('expired incremental consent preserves the agent and tells the signed-in user to retry', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const mock = mockEntra(() => assert.fail('Unexpected Foundry request'),
+    () => Response.json({ error: 'consent_required' }, { status: 400 }));
+  const request = start(mock.fetcher, undefined, entra.clientId)();
+  await request('/api/state');
+  const agent = await addAgent(request, responsesRegistration('alpha'));
+  await signIn(request, mock, agent.id);
+  const send = () => request('/api/chat', { agentId: agent.id, message: 'Keep this draft' });
+  const first = await send();
+  now += 600_001;
+  const callback = await request(mock.callback(first.data.authorizeUrl));
+  const location = new URL(callback.response.headers.get('location'), origin);
+  const { data } = await request('/api/state');
+
+  assert.equal(location.searchParams.get('agent'), agent.id);
+  assert.ok(data.account);
+  assert.equal(data.agents[0].draft, 'Keep this draft');
+  assert.match(authError(location.searchParams, Boolean(data.account)), /retry/i);
+  assert.match(authError(location.searchParams, false), /sign in again/i);
+  assert.ok((await send()).data.authorizeUrl);
 });
 
 test('A2A v1 uses Prompt task and context IDs while Hosted calls stay single-turn', async () => {

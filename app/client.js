@@ -50,9 +50,11 @@ export async function requestApi(path, payload, onText) {
   return apiResult(result, response.status);
 }
 
-export function authError(params) {
+export function authError(params, signedIn) {
   const messages = {
-    state: 'This sign-in request is no longer active. Sign in again.',
+    state: signedIn
+      ? 'This authorization request is no longer active. Retry the message or tool approval that started it.'
+      : 'This sign-in request is no longer active. Sign in again.',
     consent: 'Sign-in could not be completed. Check the account, tenant ID, and Microsoft Entra consent settings.',
     token: 'Could not get a token from Microsoft Entra. Check the tenant ID, client ID, redirect URI, and delegated permissions.',
     busy: 'Another request is in progress. Try again when it finishes.',

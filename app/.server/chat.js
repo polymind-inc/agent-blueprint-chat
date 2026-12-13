@@ -267,8 +267,8 @@ export function createChatService({
         return redirect('/?auth=state');
       }
       session.pendingAuthorizations.delete(state);
-      if (pending.expiresAt <= now) return redirect('/?auth=state');
       const back = `/?agent=${encodeURIComponent(pending.agentId ?? '')}`;
+      if (pending.expiresAt <= now) return redirect(`${back}&auth=state`);
       const code = url.searchParams.get('code');
       const finishConsent = (outcome, errorCode) => {
         const diagnosticCode = Number.isInteger(errorCode) ? `AADSTS${errorCode}` : undefined;

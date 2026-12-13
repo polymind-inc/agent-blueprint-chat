@@ -8,7 +8,9 @@ Use the next outbound request and the session state endpoint to verify transitio
 | Completed response with ID | Commit the turn. Use the session ID from the header, then the body, then the prior session. |
 | Completed or incomplete response with ID and valid OAuth link | Save the link and continuation for a manual resend. Reject consent-only replies without a usable link. |
 | Entra interaction required | Preserve the draft for the same account. Resume through the callback. |
-| Concurrent Entra consent | Match each callback to its own pending OAuth state in the same session. Consume that state once. |
+| Concurrent incremental Entra consent | Match each signed-in agent consent callback to its own pending OAuth state. Consume that state once. |
+| Initial Entra sign-in completes | Rotate the session cookie and invalidate other pending sign-ins to keep the established account. |
+| Incremental Entra consent expires | Keep the signed-in session and draft. Retry the action that required consent. |
 | Failed or interrupted stream | Keep the previous turn and streamed request draft. Release the busy flag even during token refresh. |
 | New chat | Clear messages, draft and protocol continuation IDs. |
 | A2A input required | Carry task and context IDs into the next SendMessage. |
