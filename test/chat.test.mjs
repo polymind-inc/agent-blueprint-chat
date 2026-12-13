@@ -545,6 +545,46 @@ test('completing an initial sign-in invalidates another tab’s sign-in', async 
   assert.ok((await request('/api/state')).data.account);
 });
 
+for (const redemptionFails of [false, true]) {
+  test(`a late overlapping sign-in cannot overwrite the rotated cookie (redemption fails: ${redemptionFails})`, async t => {
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const mock = mockEntra(() => assert.fail('Unexpected Foundry request'));
+    const entered = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    let slowCode;
+    const fetcher = async (url, options) => {
+      if (slowCode && options.body?.get('code') === slowCode) {
+        entered.resolve();
+        await finish.promise;
+        if (redemptionFails) throw new Error('Mock Entra connection failed');
+      }
+      return mock.fetcher(url, options);
+    };
+    const request = start(fetcher, undefined, entra.clientId, undefined, undefined, recordingLogger())();
+    await request('/api/state');
+    now += 4 * 60 * 60_000 - 1_000;
+    const slow = await request('/api/login', {});
+    const fast = await request('/api/login', {});
+    const slowCallback = mock.callback(slow.data.authorizeUrl, 'slow-account');
+    slowCode = new URL(slowCallback, origin).searchParams.get('code');
+    now += 2_000;
+    const late = request(slowCallback);
+    try {
+      await entered.promise;
+      const winner = await request(mock.callback(fast.data.authorizeUrl));
+      assert.equal(winner.response.headers.get('location'), '/?agent=');
+      assert.ok(winner.response.headers.has('set-cookie'));
+    } finally {
+      finish.resolve();
+    }
+    const { response } = await late;
+    assert.match(response.headers.get('location'), /auth=token/);
+    assert.ok(!response.headers.has('set-cookie'), 'Late callback must not issue a session cookie');
+    assert.ok((await request('/api/state')).data.account);
+  });
+}
+
 test('expired incremental consent preserves the agent and tells the signed-in user to retry', async t => {
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
@@ -554,6 +594,7 @@ test('expired incremental consent preserves the agent and tells the signed-in us
   await request('/api/state');
   const agent = await addAgent(request, responsesRegistration('alpha'));
   await signIn(request, mock, agent.id);
+  await request('/api/debug', { agentId: agent.id, enabled: true });
   const send = () => request('/api/chat', { agentId: agent.id, message: 'Keep this draft' });
   const first = await send();
   now += 600_001;
@@ -564,6 +605,7 @@ test('expired incremental consent preserves the agent and tells the signed-in us
   assert.equal(location.searchParams.get('agent'), agent.id);
   assert.ok(data.account);
   assert.equal(data.agents[0].draft, 'Keep this draft');
+  assert.equal(data.agents[0].debugRuns[0].outcome, 'failed');
   assert.match(authError(location.searchParams, Boolean(data.account)), /retry/i);
   assert.match(authError(location.searchParams, false), /sign in again/i);
   assert.ok((await send()).data.authorizeUrl);
