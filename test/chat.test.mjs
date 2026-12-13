@@ -207,6 +207,43 @@ test('Responses chat waits for downstream reads and surfaces sanitized upstream 
   assert.equal((await events.next()).done, true);
 });
 
+test('a committed turn can be replayed while a later turn is busy', async () => {
+  const entered = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const invocations = [];
+  const mock = mockEntra(async (_url, options) => {
+    const { input } = JSON.parse(options.body);
+    invocations.push(input);
+    if (input === 'Second turn') {
+      entered.resolve();
+      await finish.promise;
+    }
+    return Response.json({ id: `response-${invocations.length}`, status: 'completed', output: [] });
+  });
+  const request = start(mock.fetcher, undefined, entra.clientId)();
+  await request('/api/state');
+  const agent = await addAgent(request, responsesRegistration('agent'));
+  await signIn(request, mock, agent.id);
+  const send = (message, turnId) => request('/api/chat', { agentId: agent.id, message, turnId });
+  const firstId = randomUUID();
+  const secondId = randomUUID();
+  assert.equal((await send('First turn', firstId)).response.status, 200);
+  const second = send('Second turn', secondId);
+  try {
+    await entered.promise;
+    const replay = await send('First turn', firstId);
+    assert.equal(replay.response.status, 200);
+    assert.equal(replay.data.messages.length, 2);
+    assert.equal(replay.data.pendingTurnId, secondId);
+    assert.equal((await send('Different message', firstId)).response.status, 409);
+    assert.equal((await send('Third turn', randomUUID())).response.status, 409);
+  } finally {
+    finish.resolve();
+  }
+  assert.equal((await second).response.status, 200);
+  assert.deepEqual(invocations, ['First turn', 'Second turn']);
+});
+
 test('Cancelling during an Entra refresh releases the thread and lets a retry reuse the result', { timeout: 5000 }, async () => {
   const refreshStarted = Promise.withResolvers();
   const refreshed = Promise.withResolvers();
@@ -501,43 +538,6 @@ test('incremental consent keeps the draft and rejects a forged token and a diffe
   assert.equal((await send()).data.messages.length, 2);
   assert.equal(invocations, 1);
   assert.equal((await request('/api/state')).data.agents[0].draft, undefined);
-});
-
-test('a committed turn can be replayed while a later turn is busy', async () => {
-  const entered = Promise.withResolvers();
-  const finish = Promise.withResolvers();
-  const invocations = [];
-  const mock = mockEntra(async (_url, options) => {
-    const { input } = JSON.parse(options.body);
-    invocations.push(input);
-    if (input === 'Second turn') {
-      entered.resolve();
-      await finish.promise;
-    }
-    return Response.json({ id: `response-${invocations.length}`, status: 'completed', output: [] });
-  });
-  const request = start(mock.fetcher, undefined, entra.clientId)();
-  await request('/api/state');
-  const agent = await addAgent(request, responsesRegistration('agent'));
-  await signIn(request, mock, agent.id);
-  const send = (message, turnId) => request('/api/chat', { agentId: agent.id, message, turnId });
-  const firstId = randomUUID();
-  const secondId = randomUUID();
-  assert.equal((await send('First turn', firstId)).response.status, 200);
-  const second = send('Second turn', secondId);
-  try {
-    await entered.promise;
-    const replay = await send('First turn', firstId);
-    assert.equal(replay.response.status, 200);
-    assert.equal(replay.data.messages.length, 2);
-    assert.equal(replay.data.pendingTurnId, secondId);
-    assert.equal((await send('Different message', firstId)).response.status, 409);
-    assert.equal((await send('Third turn', randomUUID())).response.status, 409);
-  } finally {
-    finish.resolve();
-  }
-  assert.equal((await second).response.status, 200);
-  assert.deepEqual(invocations, ['First turn', 'Second turn']);
 });
 
 test('A2A v1 uses Prompt task and context IDs while Hosted calls stay single-turn', async () => {
