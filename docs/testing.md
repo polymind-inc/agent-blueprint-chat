@@ -47,6 +47,6 @@ docker build --platform linux/amd64 --tag chat-ci .
 bash scripts/check-container.sh chat-ci
 ```
 
-CI checks registration locking and temporary registry writes using the same script
-as the manual image publication workflow. This check does not publish an image or
-deploy to Azure.
+CI and the GitHub Release publication workflow check registration locking and
+temporary registry writes using the same script. The release workflow pushes the
+image to GitHub Container Registry after the check succeeds.

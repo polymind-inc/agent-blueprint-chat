@@ -1,5 +1,6 @@
 name: Bug report
 description: Report unexpected behavior in Agent Blueprint Chat.
+labels: [bug]
 body:
   - type: textarea
     id: reproduction

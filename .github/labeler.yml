@@ -1,0 +1,21 @@
+bug:
+  - head-branch: '^(fix|bugfix|hotfix)/'
+
+enhancement:
+  - head-branch: '^(feat|feature)/'
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file: ['**/*.md', 'docs/**']
+
+dependencies:
+  - changed-files:
+      - any-glob-to-any-file: 'package-lock.json'
+
+github_actions:
+  - changed-files:
+      - any-glob-to-any-file: ['.github/workflows/**', '.github/labeler.yml']
+
+javascript:
+  - changed-files:
+      - any-glob-to-any-file: ['**/*.js', '**/*.jsx', '**/*.mjs']

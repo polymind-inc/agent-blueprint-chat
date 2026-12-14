@@ -1,13 +1,16 @@
 name: Publish container image
 
 on:
-  workflow_dispatch:
+  release:
+    types: [published]
 
 permissions:
   contents: read
   packages: write
 
-concurrency: publish-container-image
+concurrency:
+  group: publish-container-image
+  queue: max
 
 jobs:
   publish:
@@ -16,22 +19,38 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Build image
+        env:
+          LC_ALL: C
         run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ||
+                "$GITHUB_REF_NAME" == latest || "$GITHUB_REF_NAME" =~ ^sha-[a-f0-9]{40}$ ]]; then
+            echo 'Use a valid container tag such as v1.2.3. The latest and commit SHA tags are reserved.' >&2
+            exit 1
+          fi
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           docker build --platform linux/amd64 \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --tag "$image:sha-$GITHUB_SHA" --tag "$image:latest" .
+            --tag "$image:sha-$GITHUB_SHA" --tag "$image:$GITHUB_REF_NAME" .
       - name: Verify image startup
         run: bash scripts/check-container.sh "ghcr.io/${GITHUB_REPOSITORY,,}:sha-$GITHUB_SHA"
       - name: Publish to GitHub Container Registry
-        if: github.ref == 'refs/heads/master'
         env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker push "$image:sha-$GITHUB_SHA"
-          docker push "$image:latest"
+          docker push "$image:$GITHUB_REF_NAME"
+
+          if [[ "$PRERELEASE" == false ]]; then
+            latest_tag=$(gh repo view "$GITHUB_REPOSITORY" --json latestRelease --jq '.latestRelease.tagName')
+            if [[ "$GITHUB_REF_NAME" == "$latest_tag" ]]; then
+              docker tag "$image:$GITHUB_REF_NAME" "$image:latest"
+              docker push "$image:latest"
+            fi
+          fi
