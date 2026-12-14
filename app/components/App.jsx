@@ -108,7 +108,7 @@ export function App({ initialState, initialSearch }) {
     if (selected && (!pendingTurnId || draftMessage !== agent.draft)) drafts.current.set(selected, draft);
     setSelected(item?.id ?? null);
     setSearchParams(item ? { agent: item.id } : {}, { replace: true, preventScrollReset: true });
-    setDraft((item && drafts.current.get(item.id)) || item?.draft || '');
+    setDraft(item ? drafts.current.get(item.id) ?? item.draft ?? '' : '');
     setError('');
   }
 
