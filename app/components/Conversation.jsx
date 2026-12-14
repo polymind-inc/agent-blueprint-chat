@@ -9,7 +9,8 @@ export function Conversation({ agent, messages, pending, partialReply, signInAva
   const showAdd = !agent && onAdd;
   const approval = agent?.approval;
   const submitting = approval?.status === 'submitting';
-  const pendingMessage = pending?.message;
+  const recoveringTurn = Boolean(agent?.pendingTurnId);
+  const pendingMessage = pending?.message ?? (recoveringTurn ? agent.draft : undefined);
   const visibleMessages = pendingMessage || partialReply ? [...messages] : messages;
   if (pendingMessage) visibleMessages.push({ role: 'user', text: pendingMessage });
   if (partialReply) visibleMessages.push({ role: 'assistant', text: partialReply, streaming: true });
@@ -86,7 +87,7 @@ export function Conversation({ agent, messages, pending, partialReply, signInAva
             </article>
           ))}
         </div>
-        {(pending || submitting) && <p className="pending" role="status">The agent is responding…</p>}
+        {(pending || submitting || recoveringTurn) && <p className="pending" role="status">The agent is responding…</p>}
       </div>
     </div>
   );

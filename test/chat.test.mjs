@@ -207,6 +207,43 @@ test('Responses chat waits for downstream reads and surfaces sanitized upstream 
   assert.equal((await events.next()).done, true);
 });
 
+test('a committed turn can be replayed while a later turn is busy', async () => {
+  const entered = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const invocations = [];
+  const mock = mockEntra(async (_url, options) => {
+    const { input } = JSON.parse(options.body);
+    invocations.push(input);
+    if (input === 'Second turn') {
+      entered.resolve();
+      await finish.promise;
+    }
+    return Response.json({ id: `response-${invocations.length}`, status: 'completed', output: [] });
+  });
+  const request = start(mock.fetcher, undefined, entra.clientId)();
+  await request('/api/state');
+  const agent = await addAgent(request, responsesRegistration('agent'));
+  await signIn(request, mock, agent.id);
+  const send = (message, turnId) => request('/api/chat', { agentId: agent.id, message, turnId });
+  const firstId = randomUUID();
+  const secondId = randomUUID();
+  assert.equal((await send('First turn', firstId)).response.status, 200);
+  const second = send('Second turn', secondId);
+  try {
+    await entered.promise;
+    const replay = await send('First turn', firstId);
+    assert.equal(replay.response.status, 200);
+    assert.equal(replay.data.messages.length, 2);
+    assert.equal(replay.data.pendingTurnId, secondId);
+    assert.equal((await send('Different message', firstId)).response.status, 409);
+    assert.equal((await send('Third turn', randomUUID())).response.status, 409);
+  } finally {
+    finish.resolve();
+  }
+  assert.equal((await second).response.status, 200);
+  assert.deepEqual(invocations, ['First turn', 'Second turn']);
+});
+
 test('Cancelling during an Entra refresh releases the thread and lets a retry reuse the result', { timeout: 5000 }, async () => {
   const refreshStarted = Promise.withResolvers();
   const refreshed = Promise.withResolvers();
@@ -558,12 +595,16 @@ test('A2A v1 uses Prompt task and context IDs while Hosted calls stay single-tur
   await request('/api/debug', { agentId: prompt, enabled: true });
   await request('/api/debug', { agentId: hosted, enabled: true });
 
-  const send = (agentId, message) => request('/api/chat', { agentId, message });
-  const firstPrompt = (await send(prompt, 'First message')).data;
+  const send = (agentId, message, turnId) => request('/api/chat', { agentId, message, turnId });
+  const turnId = '55555555-5555-4555-8555-555555555555';
+  const firstPrompt = (await send(prompt, 'First message', turnId)).data;
   assert.equal(firstPrompt.messages.at(-1).text, 'Please provide more information');
   assert.deepEqual(firstPrompt.debugRuns[0].steps.at(-1), {
     stage: 'response', outcome: 'succeeded', taskId: 'task-1', contextId: 'ctx-1', taskState: 'TASK_STATE_INPUT_REQUIRED',
   });
+  assert.deepEqual((await send(prompt, 'First message', turnId)).data, firstPrompt);
+  assert.equal((await send(prompt, 'Other message', turnId)).response.status, 409);
+  assert.equal(messages.length, 1);
   assert.equal((await send(prompt, 'More information')).data.messages.at(-1).text, 'Artifact');
   const failed = await send(prompt, 'Failure');
   assert.equal(failed.response.status, 502);

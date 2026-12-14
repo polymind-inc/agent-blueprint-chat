@@ -14,6 +14,7 @@ const sessionLifetime = 8 * 60 * 60_000;
 
 const randomId = () => randomBytes(32).toString('base64url');
 const emptyThread = () => ({ messages: [] });
+const turnIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const sessionCookiePattern = new RegExp(`(?:^|; *)${cookieName}=([A-Za-z0-9_-]{43})(?:;|$)`);
 const sessionCookie = req => sessionCookiePattern.exec(req.headers.get('cookie') ?? '')?.[1];
 
@@ -29,8 +30,18 @@ function approvalState(thread) {
 function agentState({ id, name, protocol, endpointUrl, scope }, thread, signedIn) {
   return { id, name, protocol, endpointUrl, scope, singleTurn: thread?.singleTurn ?? false,
     connected: signedIn, messages: thread?.messages ?? [], draft: thread?.draft,
+    pendingTurnId: thread?.pendingTurnId,
     approval: approvalState(thread),
     debugEnabled: thread?.debugEnabled ?? false, debugRuns: thread?.debugRuns ?? [] };
+}
+
+function turnResult(thread, debugRuns) {
+  const { messages, singleTurn } = thread;
+  return { messages, singleTurn, approval: approvalState(thread), debugRuns };
+}
+
+function ensureThreadIdle(thread) {
+  if (thread.busy) throw new RequestError(409, 'Try again after the current request finishes.');
 }
 
 const mutations = new Set(['agents', 'agents/update', 'agents/delete', 'login', 'logout', 'reset', 'chat', 'approval', 'debug']);
@@ -356,11 +367,11 @@ export function createChatService({
       return json({ agent: agentState(agent, session.threads.get(id), Boolean(session.identity)) }, creating ? 201 : 200);
     }
 
-    const { agentId, message } = payload;
+    const { agentId, message, turnId } = payload;
     const agent = agents.get(agentId);
     if (!agent) throw new RequestError(404, 'Agent not found.');
     const thread = session.threads.get(agentId) ?? emptyThread();
-    if (thread.busy) throw new RequestError(409, 'Try again after the current request finishes.');
+    if (operation !== 'chat') ensureThreadIdle(thread);
 
     if (operation === 'debug') {
       if (!session.identity) throw new RequestError(401, `Sign in to ${appName}.`);
@@ -404,15 +415,30 @@ export function createChatService({
         type: 'mcp_approval_response', approval_request_id: requestId, approve: decisions[index],
       }));
     } else {
-      if (thread.approval) throw new RequestError(409, 'Resolve the pending tool approval before sending a message.');
       input = typeof message === 'string' ? message.trim() : '';
       if (!input || input.length > 4000) throw new RequestError(400, 'Enter a message between 1 and 4,000 characters.');
+      if (turnId !== undefined) {
+        if (typeof turnId !== 'string' || !turnIdPattern.test(turnId)) {
+          throw new RequestError(400, 'The chat turn ID is invalid.');
+        }
+        const committed = thread.messages.find(item => item.turnId === turnId);
+        if (committed) {
+          if (committed.text !== input) throw new RequestError(409, 'This chat turn ID has already been used.');
+          return json({ ...turnResult(thread, thread.debugRuns), pendingTurnId: thread.pendingTurnId, draft: thread.draft });
+        }
+      }
+      ensureThreadIdle(thread);
+      if (thread.approval) throw new RequestError(409, 'Resolve the pending tool approval before sending a message.');
     }
     session.threads.set(agentId, thread);
     thread.busy = true;
+    const streaming = agent.protocol === 'responses' && req.headers.get('accept') === eventStreamType;
     if (deciding) {
       approval.status = 'submitting';
       delete approval.failure;
+    } else {
+      thread.pendingTurnId = turnId;
+      if (turnId || streaming) thread.draft = input;
     }
     const privateValues = [clientSecret, cookie, session.refreshToken];
     const debug = startDebugRun(thread, agent.protocol, privateValues);
@@ -445,12 +471,10 @@ export function createChatService({
         delete thread.draft;
         // A previous SSE result may still reference the old history while waiting for a reader.
         const reply = { role: 'assistant', text: result.text, tools: result.tools, consentLinks: result.consentLinks };
-        const turn = deciding ? [reply] : [{ role: 'user', text: input }, reply];
+        const turn = deciding ? [reply] : [{ role: 'user', text: input, turnId }, reply];
         thread.messages = thread.messages.concat(turn).slice(-100);
         debug?.finish(thread.approval ? 'awaiting-approval' : result.consentLinks ? 'awaiting-consent' : 'succeeded');
-        return { status: 200, result: {
-          messages: thread.messages, singleTurn: thread.singleTurn, approval: approvalState(thread), debugRuns: diagnostics,
-        } };
+        return { status: 200, result: turnResult(thread, diagnostics) };
       } catch (error) {
         if (error?.status === 401) {
           delete thread.accessToken;
@@ -480,13 +504,11 @@ export function createChatService({
         return failure;
       } finally {
         if (deciding && approval.status === 'submitting') approval.status = 'pending';
+        delete thread.pendingTurnId;
         thread.busy = false;
       }
     }
-    if (agent.protocol === 'responses' && req.headers.get('accept') === eventStreamType) {
-      if (!deciding) thread.draft = input;
-      return streamChat(req, headers, run, deciding);
-    }
+    if (streaming) return streamChat(req, headers, run, deciding);
     const { result, status } = await run();
     return json(result, status);
   }
