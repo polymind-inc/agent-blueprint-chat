@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { createChatService } from '../app/.server/chat.js';
 import { startDebugRun } from '../app/.server/debug.js';
 import { invokeAgent, normalizeAgent } from '../app/.server/foundry.js';
-import { requestApi } from '../app/client.js';
+import { authError, requestApi } from '../app/client.js';
 import { eventStreamType, readEventData } from '../app/event-stream.js';
 import { addAgent, origin, recordingLogger, responsesChat, responsesRegistration, start } from './helpers/chat.mjs';
 import { entra, mockEntra, signIn } from './helpers/entra.mjs';
@@ -538,6 +538,114 @@ test('incremental consent keeps the draft and rejects a forged token and a diffe
   assert.equal((await send()).data.messages.length, 2);
   assert.equal(invocations, 1);
   assert.equal((await request('/api/state')).data.agents[0].draft, undefined);
+});
+
+test('parallel incremental consents keep each agent’s draft and callback', async () => {
+  const grants = [];
+  const mock = mockEntra((_url, options) => {
+    grants.push(options.headers.authorization);
+    return Response.json({ status: 'completed', id: 'completed', output: [] });
+  }, () => Response.json({ error: 'consent_required' }, { status: 400 }));
+  const request = start(mock.fetcher, undefined, entra.clientId)();
+  await request('/api/state');
+  const alpha = await addAgent(request, responsesRegistration('alpha'));
+  const beta = await addAgent(request, responsesRegistration('beta'));
+  await signIn(request, mock, alpha.id);
+  const send = (agent, message) => request('/api/chat', { agentId: agent.id, message });
+  const first = await send(alpha, 'Restore alpha');
+  const second = await send(beta, 'Restore beta');
+  const firstCallback = mock.callback(first.data.authorizeUrl);
+  const secondCallback = mock.callback(second.data.authorizeUrl);
+
+  assert.equal((await request(firstCallback)).response.headers.get('location'), `/?agent=${alpha.id}`);
+  assert.equal((await request(firstCallback)).response.headers.get('location'), '/?auth=state');
+  assert.equal((await request(secondCallback)).response.headers.get('location'), `/?agent=${beta.id}`);
+  const { data } = await request('/api/state');
+  assert.deepEqual(data.agents.map(agent => agent.draft), ['Restore alpha', 'Restore beta']);
+  assert.equal((await send(alpha, 'Restore alpha')).data.messages.length, 2);
+  assert.equal((await send(beta, 'Restore beta')).data.messages.length, 2);
+  assert.deepEqual(grants, [`Bearer consent-${alpha.scope}`, `Bearer consent-${beta.scope}`]);
+});
+
+test('completing an initial sign-in invalidates another tab’s sign-in', async () => {
+  const mock = mockEntra(() => assert.fail('Unexpected Foundry request'));
+  const request = start(mock.fetcher, undefined, entra.clientId)();
+  await request('/api/state');
+  const first = await request('/api/login', {});
+  const second = await request('/api/login', {});
+  const firstCallback = mock.callback(first.data.authorizeUrl);
+  const secondCallback = mock.callback(second.data.authorizeUrl, 'another-account');
+
+  assert.equal((await request(firstCallback)).response.headers.get('location'), '/?agent=');
+  assert.equal((await request(secondCallback)).response.headers.get('location'), '/?auth=state');
+  assert.equal(mock.tokenCalls.length, 1);
+  assert.ok((await request('/api/state')).data.account);
+});
+
+for (const redemptionFails of [false, true]) {
+  test(`a late overlapping sign-in cannot overwrite the rotated cookie (redemption fails: ${redemptionFails})`, async t => {
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const mock = mockEntra(() => assert.fail('Unexpected Foundry request'));
+    const entered = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    let slowCode;
+    const fetcher = async (url, options) => {
+      if (slowCode && options.body?.get('code') === slowCode) {
+        entered.resolve();
+        await finish.promise;
+        if (redemptionFails) throw new Error('Mock Entra connection failed');
+      }
+      return mock.fetcher(url, options);
+    };
+    const request = start(fetcher, undefined, entra.clientId, undefined, undefined, recordingLogger())();
+    await request('/api/state');
+    now += 4 * 60 * 60_000 - 1_000;
+    const slow = await request('/api/login', {});
+    const fast = await request('/api/login', {});
+    const slowCallback = mock.callback(slow.data.authorizeUrl, 'slow-account');
+    slowCode = new URL(slowCallback, origin).searchParams.get('code');
+    now += 2_000;
+    const late = request(slowCallback);
+    try {
+      await entered.promise;
+      const winner = await request(mock.callback(fast.data.authorizeUrl));
+      assert.equal(winner.response.headers.get('location'), '/?agent=');
+      assert.ok(winner.response.headers.has('set-cookie'));
+    } finally {
+      finish.resolve();
+    }
+    const { response } = await late;
+    assert.match(response.headers.get('location'), /auth=token/);
+    assert.ok(!response.headers.has('set-cookie'), 'Late callback must not issue a session cookie');
+    assert.ok((await request('/api/state')).data.account);
+  });
+}
+
+test('expired incremental consent preserves the agent and tells the signed-in user to retry', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const mock = mockEntra(() => assert.fail('Unexpected Foundry request'),
+    () => Response.json({ error: 'consent_required' }, { status: 400 }));
+  const request = start(mock.fetcher, undefined, entra.clientId)();
+  await request('/api/state');
+  const agent = await addAgent(request, responsesRegistration('alpha'));
+  await signIn(request, mock, agent.id);
+  await request('/api/debug', { agentId: agent.id, enabled: true });
+  const send = () => request('/api/chat', { agentId: agent.id, message: 'Keep this draft' });
+  const first = await send();
+  now += 600_001;
+  const callback = await request(mock.callback(first.data.authorizeUrl));
+  const location = new URL(callback.response.headers.get('location'), origin);
+  const { data } = await request('/api/state');
+
+  assert.equal(location.searchParams.get('agent'), agent.id);
+  assert.ok(data.account);
+  assert.equal(data.agents[0].draft, 'Keep this draft');
+  assert.equal(data.agents[0].debugRuns[0].outcome, 'failed');
+  assert.match(authError(location.searchParams, Boolean(data.account)), /retry/i);
+  assert.match(authError(location.searchParams, false), /sign in again/i);
+  assert.ok((await send()).data.authorizeUrl);
 });
 
 test('A2A v1 uses Prompt task and context IDs while Hosted calls stay single-turn', async () => {

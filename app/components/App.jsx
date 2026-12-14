@@ -27,7 +27,7 @@ export function App({ initialState, initialSearch }) {
   const [draft, setDraft] = useState(initialAgent?.draft ?? '');
   const [pending, setPending] = useState(null);
   const [partialReply, setPartialReply] = useState('');
-  const [error, setError] = useState(() => authError(initialParams));
+  const [error, setError] = useState(() => authError(initialParams, Boolean(initialState.account)));
   const [actionBusy, setActionBusy] = useState(false);
   const [editor, setEditor] = useState(null);
   const [debugOpen, setDebugOpen] = useState(Boolean(initialAgent?.debugEnabled));

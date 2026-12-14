@@ -11,6 +11,7 @@ import { loadAgentRegistry } from './registry.js';
 const localOrigin = 'http://localhost:4317';
 const cookieName = 'foundry_chat';
 const sessionLifetime = 8 * 60 * 60_000;
+const maxPendingAuthorizations = 16;
 
 const randomId = () => randomBytes(32).toString('base64url');
 const emptyThread = () => ({ messages: [] });
@@ -45,6 +46,12 @@ function ensureThreadIdle(thread) {
 }
 
 const mutations = new Set(['agents', 'agents/update', 'agents/delete', 'login', 'logout', 'reset', 'chat', 'approval', 'debug']);
+
+function finishConsent(pending, outcome, errorCode) {
+  const diagnosticCode = Number.isInteger(errorCode) ? `AADSTS${errorCode}` : undefined;
+  pending.debug?.step('consent', outcome, { code: diagnosticCode });
+  pending.debug?.finish(outcome === 'succeeded' ? 'consent-completed' : 'failed');
+}
 
 async function waitFor(promise, signal) {
   if (!signal) return promise;
@@ -174,7 +181,7 @@ export function createChatService({
   function createSession(headers) {
     while (sessions.size >= maxSessions) evictOldestSession();
     const id = randomId();
-    const session = { expiresAt: Date.now() + sessionLifetime, threads: new Map() };
+    const session = { expiresAt: Date.now() + sessionLifetime, threads: new Map(), pendingAuthorizations: new Map() };
     sessions.set(id, session);
     setSessionCookie(headers, id);
     return session;
@@ -182,7 +189,20 @@ export function createChatService({
 
   function beginAuth(session, agentId, identity, scope, debug) {
     const { url, pending } = entra.start(agentId, identity, scope);
-    session.pending = { ...pending, debug };
+    const authorizations = session.pendingAuthorizations;
+    const now = Date.now();
+    for (const [state, authorization] of authorizations) {
+      if (authorization.expiresAt <= now) {
+        authorizations.delete(state);
+        finishConsent(authorization, 'failed');
+      }
+    }
+    if (authorizations.size >= maxPendingAuthorizations) {
+      const [oldestState, oldest] = authorizations.entries().next().value;
+      authorizations.delete(oldestState);
+      finishConsent(oldest, 'failed');
+    }
+    authorizations.set(pending.state, { ...pending, debug });
     return url;
   }
 
@@ -232,7 +252,9 @@ export function createChatService({
   function clearAgentConnections(agentId) {
     for (const session of sessions.values()) {
       session.threads.delete(agentId);
-      if (session.pending?.agentScope && session.pending.agentId === agentId) delete session.pending;
+      for (const [state, pending] of session.pendingAuthorizations) {
+        if (pending.agentScope && pending.agentId === agentId) session.pendingAuthorizations.delete(state);
+      }
     }
   }
 
@@ -243,10 +265,7 @@ export function createChatService({
       throw new RequestError(403, 'Open the app at its configured URL to perform this action.');
     }
     const json = (body, status = 200) => Response.json(body, { status, headers });
-    const redirect = location => {
-      headers.set('Location', location);
-      return new Response(null, { status: 303, headers });
-    };
+    const isCallback = req.method === 'GET' && operation === 'callback';
     const cookie = sessionCookie(req);
     const now = Date.now();
     for (const [id, session] of sessions) {
@@ -255,43 +274,50 @@ export function createChatService({
     let session = sessions.get(cookie);
     // Sliding expiration: extend an active session once half of its lifetime has passed,
     // so the cookie is not reissued on every request.
-    if (session && session.expiresAt - now < sessionLifetime / 2) {
+    const renewSession = session && session.expiresAt - now < sessionLifetime / 2;
+    if (renewSession) {
       session.expiresAt = now + sessionLifetime;
-      setSessionCookie(headers, cookie);
+      if (!isCallback) setSessionCookie(headers, cookie);
     }
 
-    if (req.method === 'GET' && operation === 'callback') {
-      const pending = session?.pending;
-      if (!pending || pending.expiresAt <= now || pending.state !== url.searchParams.get('state')) {
+    if (isCallback) {
+      const redirect = location => {
+        // An overlapping callback can rotate the session while this callback waits on Entra.
+        if (renewSession && sessions.get(cookie) === session) setSessionCookie(headers, cookie);
+        headers.set('Location', location);
+        return new Response(null, { status: 303, headers });
+      };
+      const state = url.searchParams.get('state');
+      const pending = session?.pendingAuthorizations.get(state);
+      if (!pending) {
         return redirect('/?auth=state');
       }
-      delete session.pending;
+      session.pendingAuthorizations.delete(state);
       const back = `/?agent=${encodeURIComponent(pending.agentId ?? '')}`;
+      if (pending.expiresAt <= now) {
+        finishConsent(pending, 'failed');
+        return redirect(`${back}&auth=state`);
+      }
       const code = url.searchParams.get('code');
-      const finishConsent = (outcome, errorCode) => {
-        const diagnosticCode = Number.isInteger(errorCode) ? `AADSTS${errorCode}` : undefined;
-        pending.debug?.step('consent', outcome, { code: diagnosticCode });
-        pending.debug?.finish(outcome === 'succeeded' ? 'consent-completed' : 'failed');
-      };
       if (!code || url.searchParams.has('error')) {
-        finishConsent('failed');
+        finishConsent(pending, 'failed');
         return redirect(`${back}&auth=consent`);
       }
       const thread = pending.agentScope ? session.threads.get(pending.agentId) : null;
       if (thread?.busy) {
-        finishConsent('failed');
+        finishConsent(pending, 'failed');
         return redirect(`${back}&auth=busy`);
       }
       if (thread) thread.busy = true;
       try {
         const { identity, token, errorCode } = await entra.redeem(code, pending);
         if (!identity || sessions.get(cookie) !== session) {
-          finishConsent('failed', errorCode);
+          finishConsent(pending, 'failed', errorCode);
           return redirect(`${back}&auth=token${Number.isInteger(errorCode) ? `&code=AADSTS${errorCode}` : ''}`);
         }
         if (pending.agentScope) {
           if (!thread || session.identity?.tenantId !== identity.tenantId || session.identity?.subject !== identity.subject) {
-            finishConsent('failed');
+            finishConsent(pending, 'failed');
             return redirect(`${back}&auth=account`);
           }
           setAccessToken(thread, token);
@@ -301,15 +327,15 @@ export function createChatService({
           sessions.set(id, session);
           session.expiresAt = Date.now() + sessionLifetime;
           session.identity = identity;
-          delete session.pending;
+          session.pendingAuthorizations.clear();
           setSessionCookie(headers, id);
         }
         if (typeof token.refresh_token === 'string' && token.refresh_token) session.refreshToken = token.refresh_token;
-        finishConsent('succeeded');
+        finishConsent(pending, 'succeeded');
         return redirect(back);
       } catch (error) {
         logServerError(logger, `${appName} could not complete Microsoft Entra sign-in`, error, [clientSecret, code, cookie]);
-        finishConsent('failed');
+        finishConsent(pending, 'failed');
         return redirect(`${back}&auth=token`);
       } finally {
         if (thread) thread.busy = false;
