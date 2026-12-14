@@ -1,5 +1,6 @@
 name: Feature request
 description: Suggest a change to Agent Blueprint Chat.
+labels: [enhancement]
 body:
   - type: textarea
     id: use-case

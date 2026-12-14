@@ -70,7 +70,7 @@ Expand **Tool activity** in a Responses API reply to inspect reported tool names
 
 ## Azure deployment options
 
-**Container Image** defaults to the project’s public GitHub Container Registry image. To pin a build, specify a tag or digest. You can also use another public `linux/amd64` image.
+**Container Image** defaults to `ghcr.io/polymind-inc/agent-blueprint-chat:latest`, which is updated when the image for the Latest GitHub Release passes the startup check and is published. To pin a build, specify a release tag such as `v1.2.3` or a digest. You can also use another public `linux/amd64` image. [GitHub Releases](https://github.com/polymind-inc/agent-blueprint-chat/releases)
 
 ### Configure virtual network egress
 
