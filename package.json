@@ -27,7 +27,7 @@
   },
   "devDependencies": {
     "@react-router/dev": "^8.5.3",
-    "playwright": "^1.66.0",
+    "playwright": "^1.66.1",
     "vite": "^8.4.1"
   }
 }
