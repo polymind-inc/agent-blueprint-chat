@@ -39,18 +39,21 @@ On the release form, select **Generate release notes** and review the result bef
 
 The workflow builds and smoke-tests the `linux/amd64` image before pushing the release tag and `sha-<commit>` to GitHub Container Registry. It also pushes `latest` if GitHub marks the stable release as Latest when the workflow publishes the image. [GitHub Actions release events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#release)
 
-## Name your branch
+## Branch Naming
 
-Start from `master` and name your branch `<type>/<short-description>`. Use lowercase letters and numbers, with hyphens between words.
+Contributors and coding agents should start new work branches from `master` and name them `<type>/<short-description>`. Choose the type by the main purpose of the pull request.
 
-| Change | Prefix | Example |
+| Type | Use for | Example |
 | --- | --- | --- |
-| New feature or improvement | `feat/` | `feat/stream-agent-replies` |
-| Bug fix | `fix/` | `fix/chat-timeout` |
-| Documentation | `docs/` | `docs/update-release-guide` |
-| Maintenance, dependencies, or CI | `chore/` | `chore/update-ci-workflow` |
+| `feat` | New features and enhancements | `feat/stream-agent-replies` |
+| `fix` | Bug fixes | `fix/chat-timeout` |
+| `docs` | Documentation changes | `docs/update-release-guide` |
+| `deps` | Dependency updates | `deps/update-react-router` |
+| `chore` | Refactoring, tests, CI and other maintenance | `chore/simplify-session-validation` |
 
-PRs from `feat/` and `feature/` branches receive `enhancement`. PRs from `fix/`, `bugfix/`, and `hotfix/` branches receive `bug`. Generated release notes use these labels to group changes. [PR labeling rules](.github/labeler.yml)
+Use a short English description with lowercase letters, digits and hyphens between words. Leave issue numbers for the pull request description. Do not use tool-specific or contributor-specific prefixes such as `codex/` or `copilot/`.
+
+Automated dependency update tools such as Dependabot may keep their generated branch names.
 
 ## Open a pull request
 
@@ -61,6 +64,6 @@ PRs from `feat/` and `feature/` branches receive `enhancement`. PRs from `fix/`,
 
 ## Automatic labels
 
-The **Bug report** and **Feature request** issue forms add `bug` and `enhancement`, respectively. The PR workflow uses [branch names](#name-your-branch) to add these labels to pull requests.
+The **Bug report** and **Feature request** issue forms add `bug` and `enhancement`, respectively. The PR workflow uses [branch names](#branch-naming) to add these labels to pull requests. PRs from `fix/`, `bugfix/` and `hotfix/` branches receive `bug`. PRs from `feat/` and `feature/` branches receive `enhancement`. Generated release notes use these labels to group changes.
 
-The PR workflow also adds labels for matching documentation, dependency lockfile, GitHub Actions, and JavaScript changes. See the [PR labeling rules](.github/labeler.yml).
+The PR workflow adds `dependencies` when `package-lock.json` changes, regardless of the branch name. It also labels documentation, GitHub Actions and JavaScript changes. See the [PR labeling rules](.github/labeler.yml).
